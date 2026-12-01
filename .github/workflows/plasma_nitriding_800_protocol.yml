@@ -76,7 +76,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Build Runner Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h && df -h /
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h && df -h /
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.0"
