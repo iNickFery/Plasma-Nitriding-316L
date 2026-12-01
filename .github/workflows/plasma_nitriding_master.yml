@@ -149,7 +149,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Dedicated Validation Runner Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h
       - uses: actions/download-artifact@v4
         with:
           name: plasma-nitriding-bin
@@ -234,7 +235,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Dedicated DoE Runner ${{ matrix.tag }} Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
       - uses: actions/download-artifact@v4
         with:
           name: plasma-nitriding-bin
@@ -305,7 +307,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Dedicated Verify Runner ${{ matrix.tag }} Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
       - uses: actions/download-artifact@v4
         with:
           name: plasma-nitriding-bin
@@ -412,7 +415,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Dedicated Ensemble Runner Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h
       - name: Install ffmpeg for 4-panel dashboard MP4
         if: ${{ inputs.render_movie == true }}
         run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
@@ -493,7 +497,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Inspect Dedicated Sweep Runner Resources
-        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
       - uses: actions/download-artifact@v4
         with:
           name: plasma-nitriding-bin
