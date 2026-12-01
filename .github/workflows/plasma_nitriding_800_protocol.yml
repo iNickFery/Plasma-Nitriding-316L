@@ -1,0 +1,859 @@
+name: Plasma Nitriding 316L v3.2 — Max 20-Runner Parallel Optimal + 800-Trial Protocol (20x40 = 800)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Data precision preset for pre-800 optimization & reference stages (all strictly 1440 atoms)"
+        required: true
+        default: "standard"
+        type: choice
+        options:
+          - quick
+          - standard
+          - publication
+      regime_for_800_trials:
+        description: "Operating point locked for the 800 independent repeat trials (20 parallel runners x 40 trials)"
+        required: true
+        default: "optimal_10kv"
+        type: choice
+        options:
+          - optimal_10kv
+          - global_5d_optimum
+          - manual_inputs
+      run_validation:
+        description: "Run Stage 02 across 8 dedicated parallel Runners (1440-atom validation)"
+        required: true
+        default: true
+        type: boolean
+      voltage_kv:
+        description: "Nominal / manual bias voltage in kV (Professor spec: 10.0 kV)"
+        required: true
+        default: "10.0"
+        type: string
+      angle_deg:
+        description: "Reference / manual polar incident angle (deg)"
+        required: true
+        default: "0.0"
+        type: string
+      trial_duration_fs:
+        description: "MD trajectory duration per independent trial in fs (default: 300.0)"
+        required: true
+        default: "300.0"
+        type: string
+      render_movie:
+        description: "Render 3D Studio MP4, WebGL2 viewer.html, GIF, stills & .xyz"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  # ===========================================================================
+  # STAGE 01: Build AVX2+LTO-fat Release Binary & Run 15 Physics Self-Tests
+  # ===========================================================================
+  stage01-build-and-check:
+    name: "Stage 01: Build (Rust 1.100 AVX2+LTO-fat) & 15 Physics Self-Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359 # 5 hours 59 minutes
+    outputs:
+      validate_ions: ${{ steps.plan.outputs.validate_ions }}
+      opt_doe_points: ${{ steps.plan.outputs.opt_doe_points }}
+      opt_doe_ions: ${{ steps.plan.outputs.opt_doe_ions }}
+      opt_verify_top: ${{ steps.plan.outputs.opt_verify_top }}
+      opt_verify_ions: ${{ steps.plan.outputs.opt_verify_ions }}
+      ensemble_ions: ${{ steps.plan.outputs.ensemble_ions }}
+      sweep_ions: ${{ steps.plan.outputs.sweep_ions }}
+      dose_ions: ${{ steps.plan.outputs.dose_ions }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect Build Runner Resources
+        run: echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)" && free -h && df -h /
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy static analysis
+        continue-on-error: true
+        run: cargo clippy --all-targets
+      - name: Build AVX2 + LTO-fat release binary
+        run: cargo build --release
+      - name: Run 15-test Many-Body EAM-ZBL & HPC Lossless self-test suite
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l check --threads "$(nproc)" | tee check_report.txt
+      - name: Resolve preset parameters
+        id: plan
+        env:
+          PRESET: ${{ inputs.preset }}
+        run: |
+          python3 - <<'PY'
+          import os
+          p = os.environ.get("PRESET") or "standard"
+          cfg = {
+              "quick":       (800,  16,  200, 5,  500,  2000,   800,  60),
+              "standard":    (3000, 16,  500, 5, 2000, 10000,  4000, 160),
+              "publication": (5000, 16, 1000, 5, 4000, 20000, 10000, 240),
+          }.get(p, (3000, 16, 500, 5, 2000, 10000, 4000, 160))
+          keys = [
+              "validate_ions", "opt_doe_points", "opt_doe_ions", "opt_verify_top",
+              "opt_verify_ions", "ensemble_ions", "sweep_ions", "dose_ions"
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for k, v in zip(keys, cfg):
+                  out.write(f"{k}={v}\n")
+          PY
+      - name: Publish Stage 01 Summary
+        run: |
+          {
+            echo "## Stage 01: Build & 15 Physics Self-Tests"
+            echo '```text'
+            cat check_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 7
+
+  # ===========================================================================
+  # STAGE 02 (8 PARALLEL RUNNERS): 1440-Atom Validation
+  # ===========================================================================
+  stage02a-val-matrix:
+    name: "Stage 02a [Val Runner ${{ matrix.label }}]: 1440-Atom Case"
+    needs: [stage01-build-and-check]
+    if: ${{ inputs.run_validation == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, label: "00_voltage_2kV" }
+          - { id: 1, label: "01_voltage_5kV" }
+          - { id: 2, label: "02_voltage_10kV" }
+          - { id: 3, label: "03_voltage_15kV" }
+          - { id: 4, label: "04_seedA_300K" }
+          - { id: 5, label: "05_seedB_300K" }
+          - { id: 6, label: "06_plane111_az45" }
+          - { id: 7, label: "07_temp_450K" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run 1440-atom validation case ${{ matrix.id }} across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l validate-case \
+            --case-id "${{ matrix.id }}" \
+            --out "val_out_${{ matrix.id }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ inputs.angle_deg }}" \
+            --validate-ions "${{ needs.stage01-build-and-check.outputs.validate_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-val-case-${{ matrix.id }}
+          path: val_out_${{ matrix.id }}/
+          retention-days: 7
+
+  stage02b-val-merge:
+    name: "Stage 02b: Merge 8 Parallel Validation Runners"
+    needs: [stage01-build-and-check, stage02a-val-matrix]
+    if: ${{ inputs.run_validation == true && needs.stage02a-val-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p-val-case-*
+          path: all_val_cases
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l merge-validate \
+            --in-dir all_val_cases \
+            --out results_validation \
+            --threads "$(nproc)"
+      - run: cat results_validation/validation.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-stage02-validation
+          path: results_validation/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 03 (16 PARALLEL DoE RUNNERS -> R1 RBF -> 5 PARALLEL VERIFY RUNNERS)
+  # ===========================================================================
+  stage03a-opt-doe-matrix:
+    name: "Stage 03a [DoE Runner ${{ matrix.tag }}/16]: 1440-Atom LHS Anchor"
+    needs: [stage01-build-and-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, tag: "00" }
+          - { id: 1, tag: "01" }
+          - { id: 2, tag: "02" }
+          - { id: 3, tag: "03" }
+          - { id: 4, tag: "04" }
+          - { id: 5, tag: "05" }
+          - { id: 6, tag: "06" }
+          - { id: 7, tag: "07" }
+          - { id: 8, tag: "08" }
+          - { id: 9, tag: "09" }
+          - { id: 10, tag: "10" }
+          - { id: 11, tag: "11" }
+          - { id: 12, tag: "12" }
+          - { id: 13, tag: "13" }
+          - { id: 14, tag: "14" }
+          - { id: 15, tag: "15" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run 1440-atom LHS DoE point ${{ matrix.id }} across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l opt-doe-point \
+            --case-id "${{ matrix.id }}" \
+            --out "doe_out_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --opt-doe-points "${{ needs.stage01-build-and-check.outputs.opt_doe_points }}" \
+            --opt-doe-ions "${{ needs.stage01-build-and-check.outputs.opt_doe_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-opt-doe-${{ matrix.tag }}
+          path: doe_out_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage03b-opt-r1:
+    name: "Stage 03b: Fit Round 1 RBF + 5D L-SHADE -> 5 Infill Targets"
+    needs: [stage01-build-and-check, stage03a-opt-doe-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p-opt-doe-*
+          path: all_doe
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-r1 \
+            --in-dir all_doe \
+            --out r1_plan \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --opt-verify-top "${{ needs.stage01-build-and-check.outputs.opt_verify_top }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-opt-r1-plan
+          path: r1_plan/
+          retention-days: 7
+
+  stage03c-opt-verify-matrix:
+    name: "Stage 03c [Verify Runner ${{ matrix.tag }}/5]: High-Stat 1440-Atom MD"
+    needs: [stage01-build-and-check, stage03b-opt-r1]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, tag: "00" }
+          - { id: 1, tag: "01" }
+          - { id: 2, tag: "02" }
+          - { id: 3, tag: "03" }
+          - { id: 4, tag: "04" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: p-opt-r1-plan
+          path: r1_plan
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-verify-case \
+            --in-dir r1_plan \
+            --case-id "${{ matrix.id }}" \
+            --out "ver_out_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --opt-verify-ions "${{ needs.stage01-build-and-check.outputs.opt_verify_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-opt-verify-${{ matrix.tag }}
+          path: ver_out_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage03d-opt-finalize:
+    name: "Stage 03d: Closed-Loop RBF Refit, Round 2 L-SHADE & Q1 Figs 6-7"
+    needs: [stage01-build-and-check, stage03b-opt-r1, stage03c-opt-verify-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: p-opt-r1-plan
+          path: opt_merge/r1_plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p-opt-verify-*
+          path: opt_merge/verified
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-finalize \
+            --in-dir opt_merge \
+            --out results_opt \
+            --threads "$(nproc)"
+      - run: cat results_opt/optimization_report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-stage03-optimize
+          path: results_opt/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 04 (12 PARALLEL RUNNERS: Single 3D + Ensemble + Dose + 9 Sweep Angles)
+  # ===========================================================================
+  stage04a-single-3d:
+    name: "Stage 04a [Runner]: Reference Single N+ & 3D Studio"
+    needs: [stage01-build-and-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg for HD MP4 rendering
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ARGS=(
+            single
+            --out out_single
+            --threads "$(nproc)"
+            --cells-x 6 --cells-y 6 --cells-z 10
+            --voltage-kv "${{ inputs.voltage_kv }}"
+            --angle-deg "${{ inputs.angle_deg }}"
+          )
+          if [ "${{ inputs.render_movie }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-prod-single
+          path: out_single/
+          retention-days: 7
+
+  stage04b-ensemble:
+    name: "Stage 04b [Runner]: Reference Ensemble & 4-Panel Video"
+    needs: [stage01-build-and-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg for 4-panel dashboard MP4
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ARGS=(
+            ensemble
+            --out out_ensemble
+            --threads "$(nproc)"
+            --cells-x 6 --cells-y 6 --cells-z 10
+            --voltage-kv "${{ inputs.voltage_kv }}"
+            --angle-deg "${{ inputs.angle_deg }}"
+            --ensemble-ions "${{ needs.stage01-build-and-check.outputs.ensemble_ions }}"
+          )
+          if [ "${{ inputs.render_movie }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-prod-ensemble
+          path: out_ensemble/
+          retention-days: 7
+
+  stage04c-dose:
+    name: "Stage 04c [Runner]: Reference Cumulative-Dose Fluence"
+    needs: [stage01-build-and-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l dose \
+            --out out_dose \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ inputs.angle_deg }}" \
+            --dose-ions "${{ needs.stage01-build-and-check.outputs.dose_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-prod-dose
+          path: out_dose/
+          retention-days: 7
+
+  stage04d-sweep-matrix:
+    name: "Stage 04d [Sweep Runner ${{ matrix.angle }} deg]: 1440-Atom Angle"
+    needs: [stage01-build-and-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { tag: "00", angle: "0.0" }
+          - { tag: "01", angle: "30.0" }
+          - { tag: "02", angle: "40.0" }
+          - { tag: "03", angle: "45.0" }
+          - { tag: "04", angle: "54.74" }
+          - { tag: "05", angle: "60.0" }
+          - { tag: "06", angle: "70.0" }
+          - { tag: "07", angle: "80.0" }
+          - { tag: "08", angle: "90.0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_sweep_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.stage01-build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: p-sweep-angle-${{ matrix.tag }}
+          path: out_sweep_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage04e-prod-merge:
+    name: "Stage 04e: Merge 12 Production Runners, Fit Channeling Law & Render Q1 Plots"
+    needs: [stage01-build-and-check, stage04a-single-3d, stage04b-ensemble, stage04c-dose, stage04d-sweep-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: p-prod-single
+          path: parts/single
+      - uses: actions/download-artifact@v4
+        with:
+          name: p-prod-ensemble
+          path: parts/ensemble
+      - uses: actions/download-artifact@v4
+        with:
+          name: p-prod-dose
+          path: parts/dose
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: p-sweep-angle-*
+          path: parts/sweep
+          merge-multiple: false
+      - run: |
+          set -euo pipefail
+          mkdir -p results_ref
+          for sub in single ensemble dose; do
+            cp -f parts/$sub/summary.txt "parts/summary_$sub.txt" || true
+            find "parts/$sub" -maxdepth 1 -type f ! -name "summary.txt" -exec cp -f {} results_ref/ \;
+          done
+          ./target/release/plasma_nitriding_316l merge-sweep \
+            --in-dir parts/sweep \
+            --out results_ref \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ inputs.voltage_kv }}"
+          cp -f results_ref/summary.txt parts/summary_sweep.txt
+          python3 - <<'PY'
+          parts = []
+          for label, fn in [
+              ("Single N+ Impact (Dedicated Runner 04a)", "parts/summary_single.txt"),
+              ("High-Stat Parallel Ensemble (Dedicated Runner 04b)", "parts/summary_ensemble.txt"),
+              ("9-Angle Channeling Sweep (9 Parallel Runners 04d)", "parts/summary_sweep.txt"),
+              ("Sequential Cumulative-Dose Fluence (Dedicated Runner 04c)", "parts/summary_dose.txt"),
+          ]:
+              parts.append(f"=== {label} ===\n" + open(fn).read().strip())
+          open("results_ref/summary.txt", "w").write("\n\n".join(parts) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-stage04-reference
+          path: results_ref/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 05: Lock Optimal Operating Point from Parallel Stages 03 & 04
+  # ===========================================================================
+  stage05-lock-optimal:
+    name: "Stage 05: Lock Optimal Operating Point for 20-Runner 800-Trial Campaign"
+    needs: [stage01-build-and-check, stage03d-opt-finalize, stage04e-prod-merge]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      opt_angle_deg: ${{ steps.lock.outputs.opt_angle_deg }}
+      opt_azimuth_deg: ${{ steps.lock.outputs.opt_azimuth_deg }}
+      opt_voltage_kv: ${{ steps.lock.outputs.opt_voltage_kv }}
+      opt_temp_k: ${{ steps.lock.outputs.opt_temp_k }}
+      regime_label: ${{ steps.lock.outputs.regime_label }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage03-optimize
+          path: stage03_opt
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage04-reference
+          path: stage04_ref
+      - name: Extract and lock optimal parameters from Stage 03 & Stage 04
+        id: lock
+        env:
+          MODE: ${{ inputs.regime_for_800_trials }}
+          MAN_V: ${{ inputs.voltage_kv }}
+          MAN_A: ${{ inputs.angle_deg }}
+        run: |
+          python3 - <<'PY'
+          import csv, json, os
+
+          mode = os.environ.get("MODE", "optimal_10kv")
+          man_v = float(os.environ.get("MAN_V", "10.0"))
+          man_a = float(os.environ.get("MAN_A", "0.0"))
+
+          with open("stage04_ref/analytical_model.json") as f:
+              m4 = json.load(f)
+          s4_opt_angle = float(m4["optimal_angle_deg"])
+          s4_max_eff = float(m4["max_hardening_pct"])
+
+          with open("stage03_opt/optimization_md.csv") as f:
+              opt_rows = list(csv.DictReader(f))
+          best5 = opt_rows[0]
+
+          if mode == "global_5d_optimum":
+              angle = float(best5["angle_deg"])
+              azim  = float(best5["azimuth_deg"])
+              volt  = float(best5["voltage_kv"])
+              temp  = float(best5["temp_k"])
+              label = f"Global 5D Optimum ({best5['regime']})"
+          elif mode == "manual_inputs":
+              angle, azim, volt, temp = man_a, 0.0, man_v, 300.0
+              label = f"Manual Reactor Spec (-{volt:.1f} kV, {angle:.1f} deg)"
+          else:
+              angle = s4_opt_angle
+              azim  = 0.0
+              volt  = man_v
+              temp  = 300.0
+              label = f"Optimal Angle @ -{volt:.1f} kV (Sweep Peak {s4_max_eff:.1f}%)"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"opt_angle_deg={angle:.3f}\n")
+              out.write(f"opt_azimuth_deg={azim:.3f}\n")
+              out.write(f"opt_voltage_kv={volt:.3f}\n")
+              out.write(f"opt_temp_k={temp:.1f}\n")
+              out.write(f"regime_label={label}\n")
+
+          summary = (
+              f"## Stage 05: Locked Operating Point for 20-Runner 800-Trial Campaign\n\n"
+              f"- **Selection Mode:** `{mode}` ({label})\n"
+              f"- **Bias Voltage:** `-{volt:.2f} kV`\n"
+              f"- **Polar Incident Angle:** `{angle:.2f} deg`\n"
+              f"- **Azimuthal Angle:** `{azim:.2f} deg`\n"
+              f"- **Crystal Target Temp:** `{temp:.0f} K`\n"
+              f"- **Substrate Geometry:** Strictly `1440` atoms (`6x6x10` FCC AISI 316L)\n"
+              f"- **Parallel Execution Plan:** `20` dedicated independent Runners x `40` trials/runner = **800 trials** simultaneously!\n"
+          )
+          with open("locked_optimal_regime.md", "w") as f:
+              f.write(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(summary)
+          print(summary)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-stage05-locked-regime
+          path: locked_optimal_regime.md
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 06: Optimal Operating Point 3D Atomistic Studio Render
+  # ===========================================================================
+  stage06-optimal-3d-studio:
+    name: "Stage 06: Optimal Operating Point 3D Atomistic Studio & Movie"
+    needs: [stage01-build-and-check, stage05-lock-optimal]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg for HD MP4 rendering
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ARGS=(
+            single
+            --out results_optimal_3d
+            --threads "$(nproc)"
+            --cells-x 6 --cells-y 6 --cells-z 10
+            --voltage-kv "${{ needs.stage05-lock-optimal.outputs.opt_voltage_kv }}"
+            --angle-deg "${{ needs.stage05-lock-optimal.outputs.opt_angle_deg }}"
+            --azimuth-deg "${{ needs.stage05-lock-optimal.outputs.opt_azimuth_deg }}"
+            --temp-k "${{ needs.stage05-lock-optimal.outputs.opt_temp_k }}"
+          )
+          if [ "${{ inputs.render_movie }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: proto-stage06-optimal-3d
+          path: results_optimal_3d/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 07: 20 PARALLEL INDEPENDENT RUNNERS x 40 TRIALS/RUNNER = 800 TRIALS!
+  # ===========================================================================
+  stage07-trials-800-matrix:
+    name: "Stage 07 [Runner ${{ matrix.batch }}/20]: Trials ${{ matrix.trial_start }}-${{ matrix.trial_end }} (40 Trials)"
+    needs: [stage01-build-and-check, stage05-lock-optimal, stage06-optimal-3d-studio]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { batch: "01", trial_start: 1, trial_end: 40 }
+          - { batch: "02", trial_start: 41, trial_end: 80 }
+          - { batch: "03", trial_start: 81, trial_end: 120 }
+          - { batch: "04", trial_start: 121, trial_end: 160 }
+          - { batch: "05", trial_start: 161, trial_end: 200 }
+          - { batch: "06", trial_start: 201, trial_end: 240 }
+          - { batch: "07", trial_start: 241, trial_end: 280 }
+          - { batch: "08", trial_start: 281, trial_end: 320 }
+          - { batch: "09", trial_start: 321, trial_end: 360 }
+          - { batch: "10", trial_start: 361, trial_end: 400 }
+          - { batch: "11", trial_start: 401, trial_end: 440 }
+          - { batch: "12", trial_start: 441, trial_end: 480 }
+          - { batch: "13", trial_start: 481, trial_end: 520 }
+          - { batch: "14", trial_start: 521, trial_end: 560 }
+          - { batch: "15", trial_start: 561, trial_end: 600 }
+          - { batch: "16", trial_start: 601, trial_end: 640 }
+          - { batch: "17", trial_start: 641, trial_end: 680 }
+          - { batch: "18", trial_start: 681, trial_end: 720 }
+          - { batch: "19", trial_start: 721, trial_end: 760 }
+          - { batch: "20", trial_start: 761, trial_end: 800 }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect Dedicated Runner ${{ matrix.batch }} Resources
+        run: |
+          echo "===== DEDICATED RUNNER ${{ matrix.batch }}/20 ====="
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
+          free -h && df -h /
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Execute 40 independent 1440-atom MD trials (#${{ matrix.trial_start }}..#${{ matrix.trial_end }})
+        run: |
+          ./target/release/plasma_nitriding_316l trials \
+            --out "results_batch_${{ matrix.batch }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --trial-start "${{ matrix.trial_start }}" \
+            --trial-count 40 \
+            --voltage-kv "${{ needs.stage05-lock-optimal.outputs.opt_voltage_kv }}" \
+            --angle-deg "${{ needs.stage05-lock-optimal.outputs.opt_angle_deg }}" \
+            --azimuth-deg "${{ needs.stage05-lock-optimal.outputs.opt_azimuth_deg }}" \
+            --temp-k "${{ needs.stage05-lock-optimal.outputs.opt_temp_k }}" \
+            --duration-fs "${{ inputs.trial_duration_fs }}"
+      - name: Publish Runner ${{ matrix.batch }} Summary
+        run: |
+          {
+            echo "### Runner ${{ matrix.batch }}/20 (Trials ${{ matrix.trial_start }}–${{ matrix.trial_end }}) on \`$(hostname)\`"
+            echo '```text'
+            cat "results_batch_${{ matrix.batch }}/batch_summary.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trials-batch-${{ matrix.batch }}
+          path: results_batch_${{ matrix.batch }}/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 08 (FINAL): Comprehensive Processing & Audit Across All 800 Trials
+  # ===========================================================================
+  stage08-final-800-analysis:
+    name: "Stage 08: Final Comprehensive 800-Trial Analysis, Q1 Plots & Master ZIP"
+    needs:
+      - stage01-build-and-check
+      - stage02b-val-merge
+      - stage03d-opt-finalize
+      - stage04e-prod-merge
+      - stage05-lock-optimal
+      - stage06-optimal-3d-studio
+      - stage07-trials-800-matrix
+    if: >-
+      always() &&
+      needs.stage07-trials-800-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-800-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Download all 20 parallel runner batches (20 x 40 = 800 trials)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: trials-batch-*
+          path: all_batches
+          merge-multiple: false
+      - if: ${{ needs.stage02b-val-merge.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: proto-stage02-validation
+          path: bundle/02_validation
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage03-optimize
+          path: bundle/03_optimization
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage04-reference
+          path: bundle/04_reference_production
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage05-locked-regime
+          path: bundle/05_locked_regime
+      - uses: actions/download-artifact@v4
+        with:
+          name: proto-stage06-optimal-3d
+          path: bundle/06_optimal_3d_studio
+      - name: Run Rust 800-Trial Aggregator, Statistical Audit & Q1 Figures 9-10
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l aggregate-trials \
+            --in-dir all_batches \
+            --out bundle/07_800_trials_comprehensive \
+            --threads "$(nproc)"
+      - name: Strict 800-Trial Completeness & Conservation Audit + Master Report Assembly
+        run: |
+          python3 - <<'PY'
+          import csv, os
+
+          with open("bundle/07_800_trials_comprehensive/all_trials.csv") as f:
+              rows = list(csv.DictReader(f))
+          ids = sorted(int(r["trial_id"]) for r in rows)
+          assert len(ids) == 800, f"Expected 800 trials, got {len(ids)}"
+          assert ids == list(range(1, 801)), "Missing or duplicate trial IDs in 1..=800!"
+
+          with open("bundle/07_800_trials_comprehensive/final_trials_probabilities.csv") as f:
+              prows = list(csv.DictReader(f))
+          cnt_sum = sum(int(r["count"]) for r in prows)
+          pct_sum = sum(float(r["probability_pct"]) for r in prows)
+          assert cnt_sum == 800, f"Reaction count sum mismatch: {cnt_sum} != 800"
+          assert abs(pct_sum - 100.0) < 0.05, f"Probability sum mismatch: {pct_sum:.3f}%"
+
+          parts = [
+              "# AISI 316L Plasma Nitriding v3.2 — Max 20-Runner Parallel Optimal + 800-Trial Protocol Report\n",
+              f"- **Strict 800-Trial Completeness Audit:** `800 / 800` unique trials across `20` parallel runners x `40` trials (**PASS**)",
+              f"- **5-Reaction Count & Probability Conservation:** `{cnt_sum} / 800` = `{pct_sum:.2f}%` (**PASS**)\n",
+              open("bundle/07_800_trials_comprehensive/FINAL_800_TRIALS_REPORT.md").read(),
+              "\n---\n" + open("bundle/05_locked_regime/locked_optimal_regime.md").read(),
+          ]
+          if os.path.exists("bundle/02_validation/validation.md"):
+              parts.append("\n---\n" + open("bundle/02_validation/validation.md").read())
+          parts.append("\n---\n" + open("bundle/03_optimization/optimization_report.md").read())
+          parts.append("\n---\n## Stage 04 Reference Summary\n```text\n" + open("bundle/04_reference_production/summary.txt").read() + "\n```\n")
+
+          with open("bundle/MASTER_800_PROTOCOL_REPORT.md", "w") as out:
+              out.write("\n".join(parts))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(open("bundle/07_800_trials_comprehensive/FINAL_800_TRIALS_REPORT.md").read())
+          print("STRICT 800-TRIAL AUDIT PASSED: 800/800 unique trials, sum(P) =", round(pct_sum, 3), "%")
+          PY
+      - name: Copy raw 20 batch folders into bundle & create Master ZIP
+        run: |
+          cp -r all_batches bundle/07_raw_20x40_batches
+          cd bundle && zip -r ../PlasmaNitriding316L_v32_800Trials_MaxParallel_Bundle.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlasmaNitriding316L-v32-800Trials-MaxParallel-Bundle
+          path: |
+            bundle/MASTER_800_PROTOCOL_REPORT.md
+            bundle/07_800_trials_comprehensive/FINAL_800_TRIALS_REPORT.md
+            PlasmaNitriding316L_v32_800Trials_MaxParallel_Bundle.zip
+          retention-days: 30
