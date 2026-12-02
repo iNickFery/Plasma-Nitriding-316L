@@ -1,0 +1,20 @@
+[package]
+name = "plasma_nitriding_316l"
+version = "3.5.0"
+edition = "2024"
+rust-version = "1.100"
+description = "10/10 Q1 Atomistic MD Studio (Many-Body EAM-ZBL + Oen-Robinson Stopping + Exact Uniform Time-Stepping + Event-Coded 3D WebGL2 & TrueType HD Video) for 1440-Atom AISI 316L"
+
+[dependencies]
+ab_glyph = "0.2"
+gif = "0.12"
+image = { version = "0.24", default-features = false, features = ["png"] }
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "line_series", "svg_backend", "ab_glyph"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false

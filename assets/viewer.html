@@ -1,0 +1,616 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AISI 316L Plasma Nitriding v2.5 — 3D WebGL2 Atomistic Event Studio</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --panel: rgba(11, 17, 30, 0.88);
+    --border: rgba(120, 155, 220, 0.25);
+    --text: #e6eefb;
+    --muted: #8ea1c2;
+    --cyan: #38bdf8;
+    --mint: #00f5d4;
+    --green: #22ff88;
+    --amber: #ff9800;
+    --red: #ff3b5c;
+    --magenta: #d946ef;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #111b31 0%, #070b14 70%);
+    color: var(--text);
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  #glCanvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; cursor: grab; }
+  #glCanvas:active { cursor: grabbing; }
+  .glass {
+    background: var(--panel); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 12px 32px rgba(0,0,0,0.48);
+  }
+  #topBar {
+    position: fixed; top: 12px; left: 12px; right: 12px;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 12px;
+    pointer-events: none; z-index: 10;
+  }
+  #brandBox { padding: 10px 15px; pointer-events: auto; max-width: 490px; }
+  #brandBox h1 { font-size: 14.5px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .badge { font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 999px; letter-spacing: 0.6px; }
+  .b-flight { background: rgba(248,250,252,0.16); color: #f8fafc; border: 1px solid rgba(248,250,252,0.45); }
+  .b-diff   { background: rgba(56,189,248,0.22); color: #7dd3fc; border: 1px solid rgba(56,189,248,0.55); }
+  .b-trap   { background: rgba(34,255,136,0.22); color: #6ee7b7; border: 1px solid rgba(34,255,136,0.6); }
+  .b-refl   { background: rgba(255,59,92,0.24); color: #fda4af; border: 1px solid rgba(255,59,92,0.6); }
+  .b-sput   { background: rgba(232,121,249,0.25); color: #f0abfc; border: 1px solid rgba(232,121,249,0.65); }
+  #subMeta { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.45; }
+  #telemetryGrid { display: flex; gap: 7px; flex-wrap: wrap; justify-content: flex-end; pointer-events: auto; }
+  .metric { padding: 7px 11px; min-width: 98px; text-align: right; }
+  .metric .k { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.6px; color: var(--muted); }
+  .metric .v { font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+
+  /* Left Scientific Color Legend & Live Event Table */
+  #legendPanel {
+    position: fixed; top: 86px; left: 12px; width: 266px; padding: 11px 13px; z-index: 10;
+    max-height: calc(100vh - 216px); overflow-y: auto;
+  }
+  .secTitle { font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); margin: 9px 0 5px; }
+  .secTitle:first-child { margin-top: 0; }
+  .legRow {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 3.5px 6px; border-radius: 6px; font-size: 11px; margin-bottom: 2px;
+    border: 1px solid transparent; transition: background 0.15s, border-color 0.15s;
+  }
+  .legRow.lit { background: rgba(30, 48, 80, 0.72); border-color: rgba(148, 185, 240, 0.35); color: #ffffff; }
+  .legLeft { display: flex; align-items: center; gap: 7px; }
+  .sw { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; box-shadow: 0 0 6px rgba(0,0,0,0.45); }
+  .legCnt { font-variant-numeric: tabular-nums; font-weight: 700; font-size: 11px; color: var(--muted); }
+
+  /* Right Controls Panel */
+  #sidePanel {
+    position: fixed; top: 86px; right: 12px; width: 244px; padding: 11px 13px; z-index: 10;
+    max-height: calc(100vh - 216px); overflow-y: auto;
+  }
+  .btnGrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  button, select {
+    background: rgba(30,41,66,0.82); color: var(--text); border: 1px solid rgba(148,163,184,0.25);
+    border-radius: 7px; padding: 6px 8px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+  }
+  button:hover, select:hover { background: rgba(51,65,98,0.92); border-color: rgba(56,189,248,0.6); }
+  button.active { background: rgba(56,189,248,0.24); border-color: var(--cyan); color: #e0f2fe; }
+  button.rec { background: rgba(239,68,68,0.28); border-color: #ef4444; color: #fecaca; }
+  .sliderRow { margin: 7px 0; }
+  .sliderHead { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+  .sliderHead span:last-child { color: var(--text); font-variant-numeric: tabular-nums; }
+  input[type="range"] { width: 100%; accent-color: var(--cyan); height: 4px; cursor: pointer; }
+
+  #bottomDock {
+    position: fixed; left: 12px; right: 12px; bottom: 12px;
+    display: grid; grid-template-columns: 1fr 350px; gap: 12px; align-items: end;
+    z-index: 10; pointer-events: none;
+  }
+  #playBar { padding: 10px 14px; pointer-events: auto; }
+  .playRow { display: flex; align-items: center; gap: 8px; }
+  #btnPlay { min-width: 72px; background: rgba(56,189,248,0.22); border-color: rgba(56,189,248,0.55); }
+  #frameSlider { flex: 1; }
+  #timeReadout { font-size: 12px; font-variant-numeric: tabular-nums; min-width: 100px; text-align: right; }
+  .hintRow { display: flex; justify-content: space-between; align-items: center; margin-top: 6px; font-size: 10.5px; color: var(--muted); }
+  #scopeBox { padding: 8px 10px; pointer-events: auto; }
+  #scopeCanvas { width: 100%; height: 84px; display: block; border-radius: 6px; background: rgba(5,9,18,0.72); }
+  .scopeLegend { display: flex; justify-content: space-between; font-size: 10px; color: var(--muted); margin-bottom: 4px; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 4px; vertical-align: middle; }
+  #fallbackMsg { display: none; position: fixed; inset: 0; align-items: center; justify-content: center; background: #070b14; color: #f8fafc; z-index: 99; padding: 24px; text-align: center; }
+  @media (max-width: 980px) { #legendPanel, #sidePanel, #scopeBox { display: none; } #bottomDock { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<canvas id="glCanvas"></canvas>
+<div id="fallbackMsg">WebGL2 is required for the 3D Atomistic Studio. Open in a modern browser.</div>
+
+<div id="topBar">
+  <div id="brandBox" class="glass">
+    <h1>AISI 316L Plasma Nitriding 3D <span id="phaseBadge" class="badge b-flight">IN FLIGHT</span></h1>
+    <div id="subMeta">Loading crystal metadata...</div>
+  </div>
+  <div id="telemetryGrid">
+    <div class="metric glass"><div class="k">Time</div><div id="mTime" class="v" style="color:var(--cyan)">0.00 fs</div></div>
+    <div class="metric glass"><div class="k">Ion Depth</div><div id="mDepth" class="v" style="color:var(--green)">0.00 A</div></div>
+    <div class="metric glass"><div class="k">Ion Energy</div><div id="mEnergy" class="v" style="color:var(--amber)">0 eV</div></div>
+    <div class="metric glass"><div class="k">Crystal Temp</div><div id="mTemp" class="v" style="color:var(--red)">300 K</div></div>
+  </div>
+</div>
+
+<!-- Left Scientific Color Legend & Live Event Guide -->
+<div id="legendPanel" class="glass">
+  <div class="secTitle">Base Lattice Elements</div>
+  <div class="legRow"><div class="legLeft"><span class="sw" style="background:#8a9fb2"></span>Fe &bull; Iron (70%)</div><span id="cFe" class="legCnt">0</span></div>
+  <div class="legRow"><div class="legLeft"><span class="sw" style="background:#249e62"></span>Cr &bull; Chromium (18%)</div><span id="cCr" class="legCnt">0</span></div>
+  <div class="legRow"><div class="legLeft"><span class="sw" style="background:#d4a72c"></span>Ni &bull; Nickel (12%)</div><span id="cNi" class="legCnt">0</span></div>
+
+  <div class="secTitle">Substrate Atom Events (Live)</div>
+  <div id="rowRecoil" class="legRow"><div class="legLeft"><span class="sw" style="background:#ff9800"></span>Cascade Recoil (KE&gt;1.5eV)</div><span id="cRecoil" class="legCnt">0</span></div>
+  <div id="rowBond" class="legRow"><div class="legLeft"><span class="sw" style="background:#00f5d4"></span>Bonded Nitride (CrN/FeN)</div><span id="cBond" class="legCnt">0</span></div>
+  <div id="rowSput" class="legRow"><div class="legLeft"><span class="sw" style="background:#d946ef"></span>Sputtered Metal Atom</div><span id="cSput" class="legCnt">0</span></div>
+
+  <div class="secTitle">N+ Ion Dynamic States</div>
+  <div id="ionSt4" class="legRow"><div class="legLeft"><span class="sw" style="background:#f8fafc"></span>In-Flight (Vacuum)</div><span class="legCnt">N+</span></div>
+  <div id="ionSt5" class="legRow"><div class="legLeft"><span class="sw" style="background:#38bdf8"></span>Diffusing / Channeling</div><span class="legCnt">N+</span></div>
+  <div id="ionSt6" class="legRow"><div class="legLeft"><span class="sw" style="background:#22ff88"></span>Trapped (Nitride)</div><span class="legCnt">N+</span></div>
+  <div id="ionSt7" class="legRow"><div class="legLeft"><span class="sw" style="background:#ff3b5c"></span>Reflected / Deviated</div><span class="legCnt">N+</span></div>
+  <div id="ionSt8" class="legRow"><div class="legLeft"><span class="sw" style="background:#e879f9"></span>Sputter Impact</div><span class="legCnt">N+</span></div>
+</div>
+
+<!-- Right Controls Panel -->
+<div id="sidePanel" class="glass">
+  <div class="secTitle">Crystal &amp; Event Focus</div>
+  <div class="sliderRow">
+    <div class="sliderHead"><span>Atom Radius Scale</span><span id="vRad">1.00x</span></div>
+    <input id="slRad" type="range" min="0.45" max="1.65" step="0.05" value="1.00">
+  </div>
+  <div class="sliderRow">
+    <div class="sliderHead"><span>X-Slice Cutaway</span><span id="vSlice">100%</span></div>
+    <input id="slSlice" type="range" min="0.20" max="1.00" step="0.02" value="1.00">
+  </div>
+  <div class="sliderRow">
+    <div class="sliderHead"><span>Base Lattice Size (Focus)</span><span id="vLatScale">100%</span></div>
+    <input id="slLatScale" type="range" min="0.20" max="1.00" step="0.05" value="1.00">
+  </div>
+
+  <div class="secTitle">Camera Presets</div>
+  <div class="btnGrid">
+    <button id="camHero">Hero 3D</button>
+    <button id="camTop">Top [001]</button>
+    <button id="camSide">Cross-Section</button>
+    <button id="camIon">Follow N+</button>
+    <button id="btnOrbit">Auto-Orbit</button>
+    <button id="btnTrail" class="active">Ion Trail</button>
+  </div>
+
+  <div class="secTitle">Export Media</div>
+  <div class="btnGrid">
+    <button id="btnPng">Save 4K PNG</button>
+    <button id="btnRec">Record WebM</button>
+  </div>
+</div>
+
+<div id="bottomDock">
+  <div id="playBar" class="glass">
+    <div class="playRow">
+      <button id="btnPlay">Pause</button>
+      <button id="btnPrev">&lsaquo;</button>
+      <button id="btnNext">&rsaquo;</button>
+      <input id="frameSlider" type="range" min="0" max="1" value="0">
+      <div id="timeReadout">0 / 0</div>
+    </div>
+    <div class="hintRow">
+      <span>Drag: Orbit &bull; Right/Shift-Drag: Pan &bull; Wheel: Zoom &bull; Space: Play/Pause</span>
+      <span>Speed:
+        <select id="selSpeed" style="width:auto;padding:2px 6px;font-size:10.5px;">
+          <option value="0.25">0.25x</option>
+          <option value="0.5">0.5x</option>
+          <option value="1" selected>1.0x</option>
+          <option value="2">2.0x</option>
+        </select>
+      </span>
+    </div>
+  </div>
+  <div id="scopeBox" class="glass">
+    <div class="scopeLegend">
+      <span><span class="dot" style="background:var(--green)"></span>Depth z(t)</span>
+      <span><span class="dot" style="background:var(--red)"></span>Temp T(t)</span>
+      <span><span class="dot" style="background:var(--amber)"></span>Ion KE(t)</span>
+    </div>
+    <canvas id="scopeCanvas" width="330" height="84"></canvas>
+  </div>
+</div>
+
+<script>
+const DATA = __DATA__;
+(function () {
+  const canvas = document.getElementById("glCanvas");
+  const gl = canvas.getContext("webgl2", { antialias: true, preserveDrawingBuffer: true, alpha: false });
+  if (!gl) { document.getElementById("fallbackMsg").style.display = "flex"; return; }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64), arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  const N = DATA.n_atoms | 0;
+  const SUB = DATA.substrate_atoms | 0;
+  const species = b64ToBytes(DATA.species_b64);
+  let nFe = 0, nCr = 0, nNi = 0;
+  for (let i = 0; i < SUB; i++) { if (species[i] === 0) nFe++; else if (species[i] === 1) nCr++; else if (species[i] === 2) nNi++; }
+  document.getElementById("cFe").textContent = String(nFe);
+  document.getElementById("cCr").textContent = String(nCr);
+  document.getElementById("cNi").textContent = String(nNi);
+  const frames = DATA.frames.map((fr) => {
+    const raw = b64ToBytes(fr.pos_b64);
+    const i16 = new Int16Array(raw.buffer, raw.byteOffset, raw.byteLength >> 1);
+    const f32 = new Float32Array(i16.length);
+    for (let i = 0; i < i16.length; i++) f32[i] = i16[i] * 0.004;
+    const states = fr.state_b64 ? b64ToBytes(fr.state_b64) : new Uint8Array(N);
+    return {
+      t_fs: fr.t_fs, temp_k: fr.temp_k, depth_a: fr.depth_a, e_ev: fr.e_ev,
+      outcome: fr.outcome, bonded: fr.bonded, bonded_sp: fr.bonded_sp || 0,
+      recoil: fr.recoil || 0, bonded_cnt: fr.bonded_cnt || 0, sput_cnt: fr.sput_cnt || 0,
+      pos: f32, states
+    };
+  });
+
+  document.getElementById("subMeta").textContent =
+    `${SUB} FCC Atoms (Many-Body EAM-ZBL) | Bias -${DATA.voltage_kv.toFixed(1)} kV | Angle ${DATA.angle_deg.toFixed(1)} deg | Uniform dt = ${(DATA.dt_frame_fs || 0.5).toFixed(3)} fs`;
+
+  const SCALE = 2.0 / Math.max(DATA.lx, DATA.ly, DATA.lz);
+  const CX = 0.5 * DATA.lx, CY = 0.5 * DATA.ly, CZ = 0.5 * DATA.lz;
+  function toWorld(x, y, z) { return [(x - CX) * SCALE, (z - CZ) * SCALE, (y - CY) * SCALE]; }
+
+  // Unified Exact RGB Palette matching movie.rs
+  function atomColorAndRadius(sp, st, latScale) {
+    if (st === 1) return [1.00, 0.60, 0.00, 0.068]; // Cascade Recoil (Amber-Orange)
+    if (st === 2) return [0.00, 0.96, 0.83, 0.074]; // Bonded Nitride (Electric Cyan-Mint)
+    if (st === 3) return [0.85, 0.27, 0.94, 0.074]; // Sputtered Metal (Neon Magenta)
+    if (st === 4) return [0.97, 0.98, 0.99, 0.095]; // N+ In-Flight (Ice White)
+    if (st === 5) return [0.22, 0.74, 0.97, 0.098]; // N+ Diffusing (Sky Blue)
+    if (st === 6) return [0.13, 1.00, 0.53, 0.098]; // N+ Trapped (Lime Green)
+    if (st === 7) return [1.00, 0.23, 0.36, 0.098]; // N+ Reflected/Deviated (Crimson Red)
+    if (st === 8) return [0.91, 0.47, 0.98, 0.102]; // N+ Sputter Impact (Hot Violet)
+    const r = 0.055 * latScale;
+    if (sp === 0) return [0.54, 0.62, 0.70, r];     // Fe
+    if (sp === 1) return [0.14, 0.62, 0.38, r];     // Cr
+    if (sp === 2) return [0.83, 0.65, 0.17, r];     // Ni
+    return [0.97, 0.98, 0.99, 0.095];
+  }
+
+  function mat4Persp(fov, aspect, near, far) {
+    const f = 1 / Math.tan(fov * 0.5), nf = 1 / (near - far);
+    return new Float32Array([f / aspect, 0, 0, 0, 0, f, 0, 0, 0, 0, (far + near) * nf, -1, 0, 0, 2 * far * near * nf, 0]);
+  }
+  function mat4LookAt(eye, tgt, up) {
+    let zx = eye[0] - tgt[0], zy = eye[1] - tgt[1], zz = eye[2] - tgt[2];
+    let zl = Math.hypot(zx, zy, zz) || 1; zx /= zl; zy /= zl; zz /= zl;
+    let xx = up[1] * zz - up[2] * zy, xy = up[2] * zx - up[0] * zz, xz = up[0] * zy - up[1] * zx;
+    let xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl;
+    let yx = zy * xz - zz * xy, yy = zz * xx - zx * xz, yz = zx * xy - zy * xx;
+    return new Float32Array([
+      xx, yx, zx, 0, xy, yy, zy, 0, xz, yz, zz, 0,
+      -(xx * eye[0] + xy * eye[1] + xz * eye[2]),
+      -(yx * eye[0] + yy * eye[1] + yz * eye[2]),
+      -(zx * eye[0] + zy * eye[1] + zz * eye[2]), 1
+    ]);
+  }
+  function mat4Mul(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+      o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3];
+    return o;
+  }
+  function compile(vsS, fsS) {
+    const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, vsS); gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, fsS); gl.compileShader(fs);
+    const p = gl.createProgram(); gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+    return p;
+  }
+
+  // Unit UV sphere mesh
+  const sphVerts = [], sphIdx = [];
+  const LAT = 12, LON = 18;
+  for (let i = 0; i <= LAT; i++) {
+    const th = (i / LAT) * Math.PI, st = Math.sin(th), ct = Math.cos(th);
+    for (let j = 0; j <= LON; j++) {
+      const ph = (j / LON) * Math.PI * 2;
+      sphVerts.push(st * Math.cos(ph), ct, st * Math.sin(ph));
+    }
+  }
+  for (let i = 0; i < LAT; i++) for (let j = 0; j < LON; j++) {
+    const a = i * (LON + 1) + j, b = a + LON + 1;
+    sphIdx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+
+  const progAtom = compile(
+    `#version 300 es
+     layout(location=0) in vec3 aUnit;
+     layout(location=1) in vec3 aInstPos;
+     layout(location=2) in vec4 aInstColRad;
+     uniform mat4 uMVP;
+     uniform float uRadScale;
+     uniform float uSliceX;
+     out vec3 vNorm; out vec3 vWorld; out vec3 vCol; out float vClip;
+     void main() {
+       vNorm = aUnit; vCol = aInstColRad.rgb;
+       float r = aInstColRad.a * uRadScale;
+       vec3 w = aInstPos + aUnit * r;
+       vWorld = w;
+       vClip = (aInstPos.x > uSliceX && aInstColRad.a < 0.062) ? 1.0 : 0.0;
+       gl_Position = uMVP * vec4(w, 1.0);
+     }`,
+    `#version 300 es
+     precision highp float;
+     in vec3 vNorm; in vec3 vWorld; in vec3 vCol; in float vClip;
+     uniform vec3 uCamPos;
+     out vec4 fragColor;
+     void main() {
+       if (vClip > 0.5) discard;
+       vec3 N = normalize(vNorm);
+       vec3 V = normalize(uCamPos - vWorld);
+       vec3 L1 = normalize(vec3(1.5, 2.2, 1.8));
+       vec3 L2 = normalize(vec3(-1.6, 0.9, -1.2));
+       float d1 = max(dot(N, L1), 0.0), d2 = max(dot(N, L2), 0.0);
+       float spec = pow(max(dot(N, normalize(L1 + V)), 0.0), 36.0);
+       float rim = pow(1.0 - max(dot(N, V), 0.0), 2.8);
+       vec3 col = vCol * (0.32 + 0.66 * d1 + 0.24 * d2) + vec3(1.0) * spec * 0.52 + vCol * rim * 0.28;
+       fragColor = vec4(col, 1.0);
+     }`
+  );
+
+  const atomVao = gl.createVertexArray(); gl.bindVertexArray(atomVao);
+  const vboSph = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, vboSph);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(sphVerts), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+  const iboSph = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, iboSph);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(sphIdx), gl.STATIC_DRAW);
+
+  const instPosBuf = gl.createBuffer(); const instPosData = new Float32Array(N * 3);
+  gl.bindBuffer(gl.ARRAY_BUFFER, instPosBuf); gl.bufferData(gl.ARRAY_BUFFER, instPosData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(1, 1);
+
+  const instColBuf = gl.createBuffer(); const instColData = new Float32Array(N * 4);
+  gl.bindBuffer(gl.ARRAY_BUFFER, instColBuf); gl.bufferData(gl.ARRAY_BUFFER, instColData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 4, gl.FLOAT, false, 0, 0); gl.vertexAttribDivisor(2, 1);
+
+  // Colored line shader (Box, Dynamic-Colored Ion Trail, 3D Chemical Bond Line)
+  const progLine = compile(
+    `#version 300 es
+     layout(location=0) in vec3 aPos;
+     uniform mat4 uMVP;
+     void main() { gl_Position = uMVP * vec4(aPos, 1.0); }`,
+    `#version 300 es
+     precision highp float;
+     uniform vec4 uColor;
+     out vec4 fragColor;
+     void main() { fragColor = uColor; }`
+  );
+
+  const c0 = toWorld(0, 0, 0), c1 = toWorld(DATA.lx, DATA.ly, DATA.lz);
+  const boxLines = new Float32Array([
+    c0[0],c0[1],c0[2], c1[0],c0[1],c0[2],  c1[0],c0[1],c0[2], c1[0],c0[1],c1[2],
+    c1[0],c0[1],c1[2], c0[0],c0[1],c1[2],  c0[0],c0[1],c1[2], c0[0],c0[1],c0[2],
+    c0[0],c1[1],c0[2], c1[0],c1[1],c0[2],  c1[0],c1[1],c0[2], c1[0],c1[1],c1[2],
+    c1[0],c1[1],c1[2], c0[0],c1[1],c1[2],  c0[0],c1[1],c1[2], c0[0],c1[1],c0[2],
+    c0[0],c0[1],c0[2], c0[0],c1[1],c0[2],  c1[0],c0[1],c0[2], c1[0],c1[1],c0[2],
+    c1[0],c0[1],c1[2], c1[0],c1[1],c1[2],  c0[0],c0[1],c1[2], c0[0],c1[1],c1[2]
+  ]);
+  const boxVao = gl.createVertexArray(); gl.bindVertexArray(boxVao);
+  const boxBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, boxBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, boxLines, gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  const trailVao = gl.createVertexArray(); gl.bindVertexArray(trailVao);
+  const trailBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, trailBuf);
+  const trailPts = frames.map((f) => { const o = SUB * 3; return toWorld(f.pos[o], f.pos[o + 1], f.pos[o + 2]); });
+  const trailSegs = [];
+  const trailVertCounts = [0];
+  const maxJump = 0.45 * Math.min(DATA.lx, DATA.ly) * SCALE;
+  for (let i = 1; i < trailPts.length; i++) {
+    const a = trailPts[i - 1], b = trailPts[i];
+    if (Math.hypot(b[0] - a[0], b[2] - a[2]) < maxJump) {
+      trailSegs.push(a[0], a[1], a[2], b[0], b[1], b[2]);
+    }
+    trailVertCounts.push(trailSegs.length / 3);
+  }
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(trailSegs), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  // Dynamic 3D Chemical Bond Line buffer (N+ <-> Bonded Metal Atom)
+  const bondVao = gl.createVertexArray(); gl.bindVertexArray(bondVao);
+  const bondBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, bondBuf);
+  const bondData = new Float32Array(6);
+  gl.bufferData(gl.ARRAY_BUFFER, bondData.byteLength, gl.DYNAMIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
+
+  const slRad = document.getElementById("slRad");
+  const slSlice = document.getElementById("slSlice");
+  const slLatScale = document.getElementById("slLatScale");
+  let forceUpload = true;
+
+  function uploadFrame(idx) {
+    const fr = frames[idx];
+    const latScale = parseFloat(slLatScale.value);
+    for (let i = 0; i < N; i++) {
+      const o = i * 3, w = toWorld(fr.pos[o], fr.pos[o + 1], fr.pos[o + 2]);
+      instPosData[o] = w[0]; instPosData[o + 1] = w[1]; instPosData[o + 2] = w[2];
+      const c = atomColorAndRadius(species[i], fr.states[i] || 0, latScale);
+      instColData[i * 4] = c[0]; instColData[i * 4 + 1] = c[1]; instColData[i * 4 + 2] = c[2]; instColData[i * 4 + 3] = c[3];
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, instPosBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, instPosData);
+    gl.bindBuffer(gl.ARRAY_BUFFER, instColBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, instColData);
+
+    if (fr.bonded >= 0 && fr.bonded < SUB) {
+      const io = SUB * 3, bo = fr.bonded * 3;
+      bondData[0] = instPosData[io]; bondData[1] = instPosData[io + 1]; bondData[2] = instPosData[io + 2];
+      bondData[3] = instPosData[bo]; bondData[4] = instPosData[bo + 1]; bondData[5] = instPosData[bo + 2];
+      gl.bindBuffer(gl.ARRAY_BUFFER, bondBuf); gl.bufferSubData(gl.ARRAY_BUFFER, 0, bondData);
+    }
+  }
+
+  // Camera
+  const cam = { yaw: -0.62, pitch: 0.36, dist: 3.65, tx: 0, ty: 0.08, tz: 0, tyaw: -0.62, tpitch: 0.36, tdist: 3.65, ttx: 0, tty: 0.08, ttz: 0, orbit: false, followIon: false };
+  let showTrail = true;
+  function preset(y, p, d, tx, ty, tz) { cam.tyaw = y; cam.tpitch = p; cam.tdist = d; cam.ttx = tx; cam.tty = ty; cam.ttz = tz; cam.orbit = false; cam.followIon = false; document.getElementById("btnOrbit").classList.remove("active"); }
+  document.getElementById("camHero").onclick = () => preset(-0.62, 0.36, 3.65, 0, 0.08, 0);
+  document.getElementById("camTop").onclick  = () => preset(0.0, 1.54, 3.35, 0, 0, 0);
+  document.getElementById("camSide").onclick = () => preset(0.0, 0.06, 3.35, 0, 0.05, 0);
+  document.getElementById("camIon").onclick  = () => { cam.followIon = !cam.followIon; cam.tdist = 1.65; };
+  document.getElementById("btnOrbit").onclick = (e) => { cam.orbit = !cam.orbit; e.target.classList.toggle("active", cam.orbit); };
+  document.getElementById("btnTrail").onclick = (e) => { showTrail = !showTrail; e.target.classList.toggle("active", showTrail); };
+
+  let drag = 0, lx = 0, ly = 0;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("pointerdown", (e) => { drag = (e.button === 2 || e.shiftKey) ? 2 : 1; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener("pointerup", () => { drag = 0; });
+  canvas.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+    if (drag === 1) { cam.tyaw -= dx * 0.007; cam.tpitch = Math.max(-1.45, Math.min(1.55, cam.tpitch + dy * 0.007)); }
+    else { const pan = cam.dist * 0.0016; cam.ttx -= dx * Math.cos(cam.yaw) * pan; cam.tty += dy * pan; }
+  });
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); cam.tdist = Math.max(0.7, Math.min(8.5, cam.tdist * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+
+  // 3-Channel Live Oscilloscope
+  const sc = document.getElementById("scopeCanvas"), sctx = sc.getContext("2d");
+  const maxD = Math.max(10, ...frames.map((f) => f.depth_a)), minD = Math.min(-6, ...frames.map((f) => f.depth_a));
+  const maxT = Math.max(520, ...frames.map((f) => f.temp_k)), maxE = Math.max(100, ...frames.map((f) => f.e_ev));
+  const tMax = Math.max(1, frames[frames.length - 1].t_fs);
+
+  function drawScope(idx) {
+    const cw = sc.width, ch = sc.height;
+    sctx.clearRect(0, 0, cw, ch);
+    const tx = (t) => 4 + (t / tMax) * (cw - 8);
+    // Ion KE (amber)
+    sctx.strokeStyle = "#ff9800"; sctx.lineWidth = 1.3; sctx.beginPath();
+    frames.forEach((f, i) => { const x = tx(f.t_fs), y = ch - 5 - (f.e_ev / maxE) * (ch - 10); i === 0 ? sctx.moveTo(x, y) : sctx.lineTo(x, y); });
+    sctx.stroke();
+    // Crystal Temp (red)
+    sctx.strokeStyle = "#ff3b5c"; sctx.lineWidth = 1.5; sctx.beginPath();
+    frames.forEach((f, i) => { const x = tx(f.t_fs), y = ch - 5 - ((f.temp_k - 240) / (maxT - 240)) * (ch - 10); i === 0 ? sctx.moveTo(x, y) : sctx.lineTo(x, y); });
+    sctx.stroke();
+    // Depth (lime green)
+    sctx.strokeStyle = "#22ff88"; sctx.lineWidth = 1.8; sctx.beginPath();
+    frames.forEach((f, i) => { const x = tx(f.t_fs), y = ch - 5 - ((f.depth_a - minD) / (maxD - minD)) * (ch - 10); i === 0 ? sctx.moveTo(x, y) : sctx.lineTo(x, y); });
+    sctx.stroke();
+    const px = tx(frames[idx].t_fs);
+    sctx.strokeStyle = "rgba(255,255,255,0.88)"; sctx.lineWidth = 1.2; sctx.beginPath(); sctx.moveTo(px, 0); sctx.lineTo(px, ch); sctx.stroke();
+  }
+
+  let playing = true, cur = 0, lastUp = -1, acc = 0, prevTs = performance.now();
+  const slider = document.getElementById("frameSlider"); slider.max = String(Math.max(0, frames.length - 1));
+  const OUTCOMES = [["IN FLIGHT","b-flight"],["DIFFUSE","b-diff"],["TRAP (NITRIDE)","b-trap"],["REFLECT","b-refl"],["DEVIATE","b-refl"],["SPUTTER","b-sput"]];
+  const BOND_NAMES = ["", "FeN", "CrN", "NiN"];
+
+  function updateHud(idx) {
+    const fr = frames[idx];
+    document.getElementById("mTime").textContent = `${fr.t_fs.toFixed(2)} fs`;
+    document.getElementById("mDepth").textContent = `${fr.depth_a.toFixed(2)} A`;
+    document.getElementById("mEnergy").textContent = `${fr.e_ev.toFixed(0)} eV`;
+    document.getElementById("mTemp").textContent = `${fr.temp_k.toFixed(1)} K`;
+    document.getElementById("timeReadout").textContent = `${idx + 1} / ${frames.length}`;
+    slider.value = String(idx);
+
+    const oc = OUTCOMES[fr.outcome] || OUTCOMES[0];
+    const b = document.getElementById("phaseBadge"); b.textContent = oc[0]; b.className = "badge " + oc[1];
+
+    // Live Legend Counters & Active Row Highlighting
+    document.getElementById("cRecoil").textContent = String(fr.recoil);
+    document.getElementById("rowRecoil").classList.toggle("lit", fr.recoil > 0);
+    document.getElementById("cBond").textContent = fr.bonded_cnt > 0 ? `${fr.bonded_cnt} (${BOND_NAMES[fr.bonded_sp] || "N"})` : "0";
+    document.getElementById("rowBond").classList.toggle("lit", fr.bonded_cnt > 0);
+    document.getElementById("cSput").textContent = String(fr.sput_cnt);
+    document.getElementById("rowSput").classList.toggle("lit", fr.sput_cnt > 0);
+
+    const ionSt = fr.states[SUB] || 4;
+    for (let s = 4; s <= 8; s++) {
+      document.getElementById(`ionSt${s}`).classList.toggle("lit", ionSt === s);
+    }
+    drawScope(idx);
+  }
+
+  document.getElementById("btnPlay").onclick = () => { playing = !playing; document.getElementById("btnPlay").textContent = playing ? "Pause" : "Play"; };
+  document.getElementById("btnPrev").onclick = () => { playing = false; document.getElementById("btnPlay").textContent = "Play"; cur = (cur - 1 + frames.length) % frames.length; };
+  document.getElementById("btnNext").onclick = () => { playing = false; document.getElementById("btnPlay").textContent = "Play"; cur = (cur + 1) % frames.length; };
+  slider.oninput = () => { cur = parseInt(slider.value, 10) || 0; };
+  window.addEventListener("keydown", (e) => { if (e.code === "Space") { e.preventDefault(); document.getElementById("btnPlay").click(); } });
+
+  slRad.oninput = () => { document.getElementById("vRad").textContent = `${parseFloat(slRad.value).toFixed(2)}x`; };
+  slSlice.oninput = () => { document.getElementById("vSlice").textContent = `${Math.round(parseFloat(slSlice.value) * 100)}%`; };
+  slLatScale.oninput = () => { document.getElementById("vLatScale").textContent = `${Math.round(parseFloat(slLatScale.value) * 100)}%`; forceUpload = true; };
+
+  document.getElementById("btnPng").onclick = () => {
+    const a = document.createElement("a"); a.download = `nitriding_316l_t${frames[cur].t_fs.toFixed(1)}fs.png`;
+    a.href = canvas.toDataURL("image/png"); a.click();
+  };
+  let rec = null, chunks = [];
+  document.getElementById("btnRec").onclick = (e) => {
+    if (rec && rec.state === "recording") { rec.stop(); e.target.textContent = "Record WebM"; e.target.classList.remove("rec"); return; }
+    rec = new MediaRecorder(canvas.captureStream(30)); chunks = [];
+    rec.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data); };
+    rec.onstop = () => { const url = URL.createObjectURL(new Blob(chunks, { type: "video/webm" })); const a = document.createElement("a"); a.href = url; a.download = "nitriding_316l_3d.webm"; a.click(); };
+    rec.start(); e.target.textContent = "Stop Rec"; e.target.classList.add("rec");
+  };
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(window.innerWidth * dpr), h = Math.floor(window.innerHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  }
+  window.addEventListener("resize", resize); resize();
+
+  function render(now) {
+    const dt = Math.min(0.1, (now - prevTs) * 0.001); prevTs = now;
+    if (playing && frames.length > 1) {
+      acc += dt * 30.0 * (parseFloat(document.getElementById("selSpeed").value) || 1);
+      if (acc >= 1) { cur = (cur + Math.floor(acc)) % frames.length; acc -= Math.floor(acc); }
+    }
+    if (cur !== lastUp || forceUpload) { uploadFrame(cur); updateHud(cur); lastUp = cur; forceUpload = false; }
+    if (cam.orbit) cam.tyaw += dt * 0.35;
+    if (cam.followIon) {
+      cam.ttx = trailPts[cur][0]; cam.tty = trailPts[cur][1]; cam.ttz = trailPts[cur][2];
+    }
+    const damp = 1 - Math.exp(-dt * 9);
+    cam.yaw += (cam.tyaw - cam.yaw) * damp; cam.pitch += (cam.tpitch - cam.pitch) * damp; cam.dist += (cam.tdist - cam.dist) * damp;
+    cam.tx += (cam.ttx - cam.tx) * damp; cam.ty += (cam.tty - cam.ty) * damp; cam.tz += (cam.ttz - cam.tz) * damp;
+
+    const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const eye = [cam.tx + cam.dist * cp * Math.sin(cam.yaw), cam.ty + cam.dist * sp, cam.tz + cam.dist * cp * Math.cos(cam.yaw)];
+    const mvp = mat4Mul(mat4Persp(42 * Math.PI / 180, canvas.width / Math.max(1, canvas.height), 0.05, 40), mat4LookAt(eye, [cam.tx, cam.ty, cam.tz], [0, 1, 0]));
+
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clearColor(0.028, 0.043, 0.082, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+
+    // 1. Wireframe Crystal Box
+    gl.useProgram(progLine);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progLine, "uMVP"), false, mvp);
+    gl.uniform4f(gl.getUniformLocation(progLine, "uColor"), 0.24, 0.40, 0.62, 0.72);
+    gl.bindVertexArray(boxVao); gl.drawArrays(gl.LINES, 0, 24);
+
+    // 2. 1440+ Instanced PBR Spheres (Event-Colored)
+    const sliceFrac = parseFloat(slSlice.value);
+    const sliceX = c0[0] + (c1[0] - c0[0]) * sliceFrac + 0.02;
+    gl.useProgram(progAtom);
+    gl.uniformMatrix4fv(gl.getUniformLocation(progAtom, "uMVP"), false, mvp);
+    gl.uniform3fv(gl.getUniformLocation(progAtom, "uCamPos"), eye);
+    gl.uniform1f(gl.getUniformLocation(progAtom, "uRadScale"), parseFloat(slRad.value));
+    gl.uniform1f(gl.getUniformLocation(progAtom, "uSliceX"), sliceX);
+    gl.bindVertexArray(atomVao);
+    gl.drawElementsInstanced(gl.TRIANGLES, sphIdx.length, gl.UNSIGNED_SHORT, 0, N);
+
+    // 3. Glowing 3D Chemical Bond Line (N+ <-> Bonded Metal)
+    const fr = frames[cur];
+    if (fr.bonded >= 0 && fr.bonded < SUB) {
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(gl.getUniformLocation(progLine, "uMVP"), false, mvp);
+      gl.uniform4f(gl.getUniformLocation(progLine, "uColor"), 0.0, 0.96, 0.83, 1.0);
+      gl.bindVertexArray(bondVao); gl.drawArrays(gl.LINES, 0, 2);
+    }
+
+    // 4. Ion 3D Flight Trail (colored by current N+ state)
+    if (showTrail && cur >= 1) {
+      const ionC = atomColorAndRadius(3, fr.states[SUB] || 4, 1.0);
+      gl.useProgram(progLine);
+      gl.uniformMatrix4fv(gl.getUniformLocation(progLine, "uMVP"), false, mvp);
+      gl.uniform4f(gl.getUniformLocation(progLine, "uColor"), ionC[0], ionC[1], ionC[2], 0.95);
+      const tv = trailVertCounts[cur] || 0;
+      if (tv >= 2) { gl.bindVertexArray(trailVao); gl.drawArrays(gl.LINES, 0, tv); }
+    }
+
+    requestAnimationFrame(render);
+  }
+  requestAnimationFrame(render);
+})();
+</script>
+</body>
+</html>

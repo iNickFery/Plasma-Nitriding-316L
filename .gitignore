@@ -1,0 +1,7 @@
+/target/
+/results/
+/results_*/
+/output/
+*.zip
+*.mp4
+__pycache__/
