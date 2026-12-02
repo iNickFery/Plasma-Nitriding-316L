@@ -1,0 +1,968 @@
+name: Plasma Nitriding 316L v3.5 Master Pipeline (3-Level Parallel Angle Zoom 0.01 deg | Max 20 Runners)
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - ".github/workflows/plasma_nitriding_master.yml"
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Data precision preset (all strictly 1440 atoms, 3-level 0.01-deg parallel angle zoom)"
+        required: true
+        default: "standard"
+        type: choice
+        options:
+          - quick
+          - standard
+          - publication
+      run_validation:
+        description: "Run Stage 2 across 8 dedicated parallel Runners (1440-atom validation)"
+        required: true
+        default: true
+        type: boolean
+      voltage_kv:
+        description: "Negative target bias voltage in kV"
+        required: true
+        default: "10.0"
+        type: string
+      render_movie:
+        description: "Render 3D viewer.html, movie.mp4, ensemble_anim.mp4 & 100s Full-HD 1080p Documentary"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  # ===========================================================================
+  # STAGE 1: Build AVX2+FMA3+LTO-fat Binary & Run 17 Physics Self-Tests
+  # ===========================================================================
+  stage1-build-and-check:
+    name: "Stage 1: Build (Rust 1.100 AVX2+LTO-fat) & 17 Physics Self-Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      validate_ions: ${{ steps.plan.outputs.validate_ions }}
+      opt_doe_points: ${{ steps.plan.outputs.opt_doe_points }}
+      opt_doe_ions: ${{ steps.plan.outputs.opt_doe_ions }}
+      opt_verify_top: ${{ steps.plan.outputs.opt_verify_top }}
+      opt_verify_ions: ${{ steps.plan.outputs.opt_verify_ions }}
+      ensemble_ions: ${{ steps.plan.outputs.ensemble_ions }}
+      sweep_ions: ${{ steps.plan.outputs.sweep_ions }}
+      dose_ions: ${{ steps.plan.outputs.dose_ions }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Inspect Build Runner Resources
+        run: |
+          echo "Runner: $RUNNER_NAME | Hostname: $(hostname) | CPUs: $(nproc)"
+          free -h && df -h /
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy static analysis
+        continue-on-error: true
+        run: cargo clippy --all-targets
+      - name: Build AVX2 + LTO-fat release binary
+        run: cargo build --release
+      - name: Run 17-test Many-Body EAM-ZBL & HPC Lossless self-test suite
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l check --threads "$(nproc)" | tee check_report.txt
+      - name: Resolve high-precision 1440-atom preset parameters
+        id: plan
+        env:
+          PRESET: ${{ inputs.preset }}
+        run: |
+          python3 - <<'PY'
+          import os
+          p = os.environ.get("PRESET") or "standard"
+          cfg = {
+              "quick":       (800,  20,  200, 5,  500,  2000,   800,  60),
+              "standard":    (3000, 20,  500, 5, 2000, 10000,  4000, 160),
+              "publication": (5000, 20, 1000, 5, 4000, 20000,  8000, 240),
+          }.get(p, (3000, 20, 500, 5, 2000, 10000, 4000, 160))
+          keys = [
+              "validate_ions", "opt_doe_points", "opt_doe_ions", "opt_verify_top",
+              "opt_verify_ions", "ensemble_ions", "sweep_ions", "dose_ions"
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for k, v in zip(keys, cfg):
+                  out.write(f"{k}={v}\n")
+          PY
+      - name: Publish Stage 1 Summary
+        run: |
+          {
+            echo "## Stage 1: Build & 17 Many-Body EAM-ZBL Self-Tests"
+            echo '```text'
+            cat check_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload compiled binary
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 7
+
+  # ===========================================================================
+  # STAGE 2 (8 PARALLEL RUNNERS): 1440-Atom Validation
+  # ===========================================================================
+  stage2a-val-matrix:
+    name: "Stage 2a [Val Runner ${{ matrix.label }}]: 1440-Atom Case"
+    needs: [stage1-build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_validation == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, label: "00_voltage_2kV" }
+          - { id: 1, label: "01_voltage_5kV" }
+          - { id: 2, label: "02_voltage_10kV" }
+          - { id: 3, label: "03_voltage_15kV" }
+          - { id: 4, label: "04_seedA_300K" }
+          - { id: 5, label: "05_seedB_300K" }
+          - { id: 6, label: "06_plane111_az45" }
+          - { id: 7, label: "07_temp_450K" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run 1440-atom validation case ${{ matrix.id }} across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l validate-case \
+            --case-id "${{ matrix.id }}" \
+            --out "val_out_${{ matrix.id }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "0.0" \
+            --validate-ions "${{ needs.stage1-build-and-check.outputs.validate_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-val-case-${{ matrix.id }}
+          path: val_out_${{ matrix.id }}/
+          retention-days: 7
+
+  stage2b-val-merge:
+    name: "Stage 2b: Merge 8 Parallel Validation Runners -> validation.md"
+    needs: [stage1-build-and-check, stage2a-val-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_validation == true && needs.stage2a-val-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-val-case-*
+          path: all_val_cases
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l merge-validate \
+            --in-dir all_val_cases \
+            --out results_validation \
+            --threads "$(nproc)"
+      - run: cat results_validation/validation.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage2-validation-results
+          path: results_validation/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 3 (20 PARALLEL 8D DoE -> R1 RBF -> 5 PARALLEL VERIFY RUNNERS)
+  # ===========================================================================
+  stage3a-opt-doe-matrix:
+    name: "Stage 3a [DoE Runner ${{ matrix.tag }}/20]: 1440-Atom LHS Anchor"
+    needs: [stage1-build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, tag: "00" }
+          - { id: 1, tag: "01" }
+          - { id: 2, tag: "02" }
+          - { id: 3, tag: "03" }
+          - { id: 4, tag: "04" }
+          - { id: 5, tag: "05" }
+          - { id: 6, tag: "06" }
+          - { id: 7, tag: "07" }
+          - { id: 8, tag: "08" }
+          - { id: 9, tag: "09" }
+          - { id: 10, tag: "10" }
+          - { id: 11, tag: "11" }
+          - { id: 12, tag: "12" }
+          - { id: 13, tag: "13" }
+          - { id: 14, tag: "14" }
+          - { id: 15, tag: "15" }
+          - { id: 16, tag: "16" }
+          - { id: 17, tag: "17" }
+          - { id: 18, tag: "18" }
+          - { id: 19, tag: "19" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-doe-point \
+            --case-id "${{ matrix.id }}" \
+            --out "doe_out_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --opt-doe-points "${{ needs.stage1-build-and-check.outputs.opt_doe_points }}" \
+            --opt-doe-ions "${{ needs.stage1-build-and-check.outputs.opt_doe_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-opt-doe-${{ matrix.tag }}
+          path: doe_out_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage3b-opt-r1:
+    name: "Stage 3b: Fit Round 1 RBF + 8D L-SHADE -> 5 Infill Targets"
+    needs: [stage1-build-and-check, stage3a-opt-doe-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-opt-doe-*
+          path: all_doe
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-r1 \
+            --in-dir all_doe \
+            --out r1_plan \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --opt-verify-top "${{ needs.stage1-build-and-check.outputs.opt_verify_top }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-opt-r1-plan
+          path: r1_plan/
+          retention-days: 7
+
+  stage3c-opt-verify-matrix:
+    name: "Stage 3c [Verify Runner ${{ matrix.tag }}/5]: High-Stat 1440-Atom MD"
+    needs: [stage1-build-and-check, stage3b-opt-r1]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, tag: "00" }
+          - { id: 1, tag: "01" }
+          - { id: 2, tag: "02" }
+          - { id: 3, tag: "03" }
+          - { id: 4, tag: "04" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-opt-r1-plan
+          path: r1_plan
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-verify-case \
+            --in-dir r1_plan \
+            --case-id "${{ matrix.id }}" \
+            --out "ver_out_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --opt-verify-ions "${{ needs.stage1-build-and-check.outputs.opt_verify_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-opt-verify-${{ matrix.tag }}
+          path: ver_out_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage3d-opt-finalize:
+    name: "Stage 3d: Closed-Loop RBF Refit, Round 2 L-SHADE & Q1 Figs 6-7"
+    needs: [stage1-build-and-check, stage3b-opt-r1, stage3c-opt-verify-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-opt-r1-plan
+          path: opt_merge/r1_plan
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-opt-verify-*
+          path: opt_merge/verified
+          merge-multiple: false
+      - run: |
+          ./target/release/plasma_nitriding_316l opt-finalize \
+            --in-dir opt_merge \
+            --out results_opt \
+            --threads "$(nproc)"
+      - run: cat results_opt/optimization_report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage3-optimization-results
+          path: results_opt/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 4: 3-LEVEL ADAPTIVE PARALLEL ANGLE ZOOM (1.00 -> 0.10 -> 0.01 deg!)
+  # ===========================================================================
+  stage4a-zoom1-matrix:
+    name: "Stage 4a [Zoom L1 | ${{ matrix.angle }} deg]: 0..20 deg (21 Parallel Runners)"
+    needs: [stage1-build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { tag: "00", angle: "0.00" }
+          - { tag: "01", angle: "1.00" }
+          - { tag: "02", angle: "2.00" }
+          - { tag: "03", angle: "3.00" }
+          - { tag: "04", angle: "4.00" }
+          - { tag: "05", angle: "5.00" }
+          - { tag: "06", angle: "6.00" }
+          - { tag: "07", angle: "7.00" }
+          - { tag: "08", angle: "8.00" }
+          - { tag: "09", angle: "9.00" }
+          - { tag: "10", angle: "10.00" }
+          - { tag: "11", angle: "11.00" }
+          - { tag: "12", angle: "12.00" }
+          - { tag: "13", angle: "13.00" }
+          - { tag: "14", angle: "14.00" }
+          - { tag: "15", angle: "15.00" }
+          - { tag: "16", angle: "16.00" }
+          - { tag: "17", angle: "17.00" }
+          - { tag: "18", angle: "18.00" }
+          - { tag: "19", angle: "19.00" }
+          - { tag: "20", angle: "20.00" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run L1 angle ${{ matrix.angle }} deg across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z1_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.stage1-build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-z1-${{ matrix.tag }}
+          path: out_z1_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage4b-zoom1-pick:
+    name: "Stage 4b: Pick Best Integer Angle -> Build 0.10 deg Parallel Matrix (19 Runners)"
+    needs: [stage1-build-and-check, stage4a-zoom1-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      best_angle: ${{ steps.pick.outputs.best_angle }}
+      best_eff: ${{ steps.pick.outputs.best_eff }}
+      next_matrix: ${{ steps.pick.outputs.next_matrix }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-z1-*
+          path: z1_dir
+          merge-multiple: false
+      - name: Select L1 Winner & Generate 0.10-deg Parallel Matrix
+        id: pick
+        run: |
+          python3 - <<'PY'
+          import csv, glob, json, os
+
+          files = sorted(glob.glob("z1_dir/**/sweep_angle.csv", recursive=True))
+          rows = []
+          for fp in files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          assert rows, "No sweep_angle.csv files found in z1_dir!"
+          rows.sort(key=lambda x: x["angle"])
+
+          # Pick best angle: highest hardening efficiency, tie-broken by lowest sputter, lowest reflect, deepest depth, smallest angle
+          best = max(rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+          center = best["angle"]
+          step = 0.1
+          half_cnt = 9
+          start = round(center - half_cnt * step, 6)
+          end = round(center + half_cnt * step, 6)
+          if start < 0.0:
+              start = 0.0
+          elif end > 90.0:
+              start = round(90.0 - 2 * half_cnt * step, 6)
+          next_angles = [round(start + k * step, 4) for k in range(2 * half_cnt + 1)]
+          matrix_obj = {"include": [{"tag": f"{k:02d}", "angle": f"{a:.2f}"} for k, a in enumerate(next_angles)]}
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"best_angle={center:.2f}\n")
+              out.write(f"best_eff={best['eff']:.3f}\n")
+              out.write("next_matrix=" + json.dumps(matrix_obj, separators=(",", ":")) + "\n")
+
+          lines = [
+              f"## Angle Zoom Level 1 Winner -> `{center:.2f} deg` (Hardening Eff = **{best['eff']:.2f}%**, Sputter = {best['sput']:.2f}%)\n",
+              f"- **Next Parallel Zoom Window ({len(next_angles)} Runners @ step `0.10 deg`):** `{next_angles[0]:.2f} deg` .. `{next_angles[-1]:.2f} deg`\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) |",
+              "|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in rows:
+              mark = " **" if abs(r["angle"] - center) < 1e-4 else " "
+              endm = "**" if abs(r["angle"] - center) < 1e-4 else ""
+              lines.append(f"|{mark}{r['angle']:.2f}{endm} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{mark}{r['eff']:.2f}{endm} |")
+          md = "\n".join(lines) + "\n"
+          with open("zoom1_summary.md", "w") as mf:
+              mf.write(md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(md)
+          print(f"LEVEL 1 WINNER: {center:.2f} deg (Eff={best['eff']:.2f}%) -> next {next_angles[0]:.2f}..{next_angles[-1]:.2f}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-z1-report
+          path: zoom1_summary.md
+          retention-days: 7
+
+  stage4c-zoom2-matrix:
+    name: "Stage 4c [Zoom L2 | ${{ matrix.angle }} deg]: 0.10 deg Step (19 Parallel Runners)"
+    needs: [stage1-build-and-check, stage4b-zoom1-pick]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.stage4b-zoom1-pick.outputs.next_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run L2 angle ${{ matrix.angle }} deg across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z2_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.stage1-build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-z2-${{ matrix.tag }}
+          path: out_z2_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage4d-zoom2-pick:
+    name: "Stage 4d: Pick Best 0.10-deg Angle -> Build 0.01 deg Parallel Matrix (19 Runners)"
+    needs: [stage1-build-and-check, stage4c-zoom2-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      best_angle: ${{ steps.pick.outputs.best_angle }}
+      best_eff: ${{ steps.pick.outputs.best_eff }}
+      next_matrix: ${{ steps.pick.outputs.next_matrix }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-z2-*
+          path: z2_dir
+          merge-multiple: false
+      - name: Select L2 Winner & Generate 0.01-deg Parallel Matrix
+        id: pick
+        run: |
+          python3 - <<'PY'
+          import csv, glob, json, os
+
+          files = sorted(glob.glob("z2_dir/**/sweep_angle.csv", recursive=True))
+          rows = []
+          for fp in files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          assert rows, "No sweep_angle.csv files found in z2_dir!"
+          rows.sort(key=lambda x: x["angle"])
+
+          # Pick best angle: highest hardening efficiency, tie-broken by lowest sputter, lowest reflect, deepest depth, smallest angle
+          best = max(rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+          center = best["angle"]
+          step = 0.01
+          half_cnt = 9
+          start = round(center - half_cnt * step, 6)
+          end = round(center + half_cnt * step, 6)
+          if start < 0.0:
+              start = 0.0
+          elif end > 90.0:
+              start = round(90.0 - 2 * half_cnt * step, 6)
+          next_angles = [round(start + k * step, 4) for k in range(2 * half_cnt + 1)]
+          matrix_obj = {"include": [{"tag": f"{k:02d}", "angle": f"{a:.2f}"} for k, a in enumerate(next_angles)]}
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"best_angle={center:.2f}\n")
+              out.write(f"best_eff={best['eff']:.3f}\n")
+              out.write("next_matrix=" + json.dumps(matrix_obj, separators=(",", ":")) + "\n")
+
+          lines = [
+              f"## Angle Zoom Level 2 Winner -> `{center:.2f} deg` (Hardening Eff = **{best['eff']:.2f}%**, Sputter = {best['sput']:.2f}%)\n",
+              f"- **Next Parallel Zoom Window ({len(next_angles)} Runners @ step `0.01 deg`):** `{next_angles[0]:.2f} deg` .. `{next_angles[-1]:.2f} deg`\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) |",
+              "|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in rows:
+              mark = " **" if abs(r["angle"] - center) < 1e-4 else " "
+              endm = "**" if abs(r["angle"] - center) < 1e-4 else ""
+              lines.append(f"|{mark}{r['angle']:.2f}{endm} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{mark}{r['eff']:.2f}{endm} |")
+          md = "\n".join(lines) + "\n"
+          with open("zoom2_summary.md", "w") as mf:
+              mf.write(md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(md)
+          print(f"LEVEL 2 WINNER: {center:.2f} deg (Eff={best['eff']:.2f}%) -> next {next_angles[0]:.2f}..{next_angles[-1]:.2f}")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-z2-report
+          path: zoom2_summary.md
+          retention-days: 7
+
+  stage4e-zoom3-matrix:
+    name: "Stage 4e [Zoom L3 | ${{ matrix.angle }} deg]: 0.01 deg Step (19 Parallel Runners)"
+    needs: [stage1-build-and-check, stage4d-zoom2-pick]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.stage4d-zoom2-pick.outputs.next_matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Run L3 ultra-fine angle ${{ matrix.angle }} deg across all CPU cores
+        run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z3_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.stage1-build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-z3-${{ matrix.tag }}
+          path: out_z3_${{ matrix.tag }}/
+          retention-days: 7
+
+  stage4f-zoom3-finalize:
+    name: "Stage 4f: Merge All 3 Zoom Levels (59 Runners) & Lock Exact 0.01-deg Optimal Angle"
+    needs: [stage1-build-and-check, stage4b-zoom1-pick, stage4d-zoom2-pick, stage4e-zoom3-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      best_angle_deg: ${{ steps.lock.outputs.best_angle_deg }}
+      best_eff_pct: ${{ steps.lock.outputs.best_eff_pct }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-z1-*
+          path: all_zoom/L1
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-z2-*
+          path: all_zoom/L2
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: m-z3-*
+          path: all_zoom/L3
+          merge-multiple: false
+      - name: Merge all 3 zoom levels, fit channeling model & lock exact 0.01-deg winner
+        id: lock
+        env:
+          L1_ANG: ${{ needs.stage4b-zoom1-pick.outputs.best_angle }}
+          L1_EFF: ${{ needs.stage4b-zoom1-pick.outputs.best_eff }}
+          L2_ANG: ${{ needs.stage4d-zoom2-pick.outputs.best_angle }}
+          L2_EFF: ${{ needs.stage4d-zoom2-pick.outputs.best_eff }}
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l merge-sweep \
+            --in-dir all_zoom \
+            --out results_zoom \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ inputs.voltage_kv }}"
+          python3 - <<'PY'
+          import csv, glob, os
+
+          l3_files = sorted(glob.glob("all_zoom/L3/**/sweep_angle.csv", recursive=True))
+          l3_rows = []
+          for fp in l3_files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      l3_rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          l3_rows.sort(key=lambda x: x["angle"])
+          best3 = max(l3_rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"best_angle_deg={best3['angle']:.2f}\n")
+              out.write(f"best_eff_pct={best3['eff']:.3f}\n")
+
+          lines = [
+              "# 3-Level Adaptive Parallel Angle Zoom Optimization Report\n",
+              f"- **Level 1 (`1.00 deg` x 21 Runners, 0.00..20.00 deg):** Winner = `{os.environ['L1_ANG']} deg` (Eff = `{os.environ['L1_EFF']}%`)",
+              f"- **Level 2 (`0.10 deg` x 19 Runners):** Winner = `{os.environ['L2_ANG']} deg` (Eff = `{os.environ['L2_EFF']}%`)",
+              f"- **Level 3 (`0.01 deg` x 19 Runners):** **FINAL LOCKED OPTIMAL ANGLE = `{best3['angle']:.2f} deg`** (Eff = **{best3['eff']:.2f}%**, Sputter = {best3['sput']:.2f}%)\n",
+              "## Level 3 Ultra-Fine Grid (`0.01 deg` Resolution)\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) |",
+              "|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in l3_rows:
+              mark = " **" if abs(r["angle"] - best3["angle"]) < 1e-4 else " "
+              endm = "**" if abs(r["angle"] - best3["angle"]) < 1e-4 else ""
+              lines.append(f"|{mark}{r['angle']:.2f}{endm} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{mark}{r['eff']:.2f}{endm} |")
+          md = "\n".join(lines) + "\n"
+          with open("results_zoom/angle_zoom_report.md", "w") as mf:
+              mf.write(md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(md)
+          print(f"FINAL LOCKED 0.01-DEG OPTIMAL ANGLE: {best3['angle']:.2f} deg (Eff={best3['eff']:.2f}%)")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-zoom-merged
+          path: results_zoom/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 5 (3 PARALLEL RUNNERS): HIGH-PRECISION PRODUCTION AT LOCKED 0.01-DEG OPTIMUM!
+  # ===========================================================================
+  stage5a-single-3d:
+    name: "Stage 5a [Runner]: High-Precision Single N+ & 3D Studio @ Optimal Angle"
+    needs: [stage1-build-and-check, stage4f-zoom3-finalize]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg for HD MP4 rendering
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ARGS=(
+            single
+            --out out_single
+            --threads "$(nproc)"
+            --cells-x 6 --cells-y 6 --cells-z 10
+            --voltage-kv "${{ inputs.voltage_kv }}"
+            --angle-deg "${{ needs.stage4f-zoom3-finalize.outputs.best_angle_deg }}"
+          )
+          if [ "${{ inputs.render_movie }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-prod-single
+          path: out_single/
+          retention-days: 7
+
+  stage5b-ensemble:
+    name: "Stage 5b [Runner]: 10k/20k High-Stat Ensemble & 4-Panel Video @ Optimal Angle"
+    needs: [stage1-build-and-check, stage4f-zoom3-finalize]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg for 4-panel dashboard MP4
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ARGS=(
+            ensemble
+            --out out_ensemble
+            --threads "$(nproc)"
+            --cells-x 6 --cells-y 6 --cells-z 10
+            --voltage-kv "${{ inputs.voltage_kv }}"
+            --angle-deg "${{ needs.stage4f-zoom3-finalize.outputs.best_angle_deg }}"
+            --ensemble-ions "${{ needs.stage1-build-and-check.outputs.ensemble_ions }}"
+          )
+          if [ "${{ inputs.render_movie }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-prod-ensemble
+          path: out_ensemble/
+          retention-days: 7
+
+  stage5c-dose:
+    name: "Stage 5c [Runner]: Sequential Cumulative-Dose Fluence @ Optimal Angle"
+    needs: [stage1-build-and-check, stage4f-zoom3-finalize]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l dose \
+            --out out_dose \
+            --threads "$(nproc)" \
+            --cells-x 6 --cells-y 6 --cells-z 10 \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ needs.stage4f-zoom3-finalize.outputs.best_angle_deg }}" \
+            --dose-ions "${{ needs.stage1-build-and-check.outputs.dose_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: m-prod-dose
+          path: out_dose/
+          retention-days: 7
+
+  stage5d-prod-merge:
+    name: "Stage 5d: Merge Zoom + Optimal Production & Render All Q1 Plots"
+    needs: [stage1-build-and-check, stage4f-zoom3-finalize, stage5a-single-3d, stage5b-ensemble, stage5c-dose]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-zoom-merged
+          path: parts/zoom
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-prod-single
+          path: parts/single
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-prod-ensemble
+          path: parts/ensemble
+      - uses: actions/download-artifact@v4
+        with:
+          name: m-prod-dose
+          path: parts/dose
+      - run: |
+          set -euo pipefail
+          mkdir -p results_full
+          for sub in zoom single ensemble dose; do
+            cp -f parts/$sub/summary.txt "parts/summary_$sub.txt" || true
+            find "parts/$sub" -maxdepth 1 -type f ! -name "summary.txt" -exec cp -f {} results_full/ \;
+          done
+          ./target/release/plasma_nitriding_316l plot --out results_full --threads "$(nproc)"
+          python3 - <<'PY'
+          parts = []
+          for label, fn in [
+              ("3-Level Parallel Angle Zoom (59 Runners, 0.01-deg Precision)", "parts/summary_zoom.txt"),
+              ("High-Precision Single N+ Impact @ Optimal Angle", "parts/summary_single.txt"),
+              ("High-Stat Parallel Ensemble @ Optimal Angle", "parts/summary_ensemble.txt"),
+              ("Sequential Cumulative-Dose Fluence @ Optimal Angle", "parts/summary_dose.txt"),
+          ]:
+              parts.append(f"=== {label} ===\n" + open(fn).read().strip())
+          open("results_full/summary.txt", "w").write("\n\n".join(parts) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage4-production-results
+          path: results_full/
+          retention-days: 30
+
+  # ===========================================================================
+  # STAGE 6: Scientific Audit, 100s Full-HD 1080p Documentary & Master Bundle
+  # ===========================================================================
+  stage6-audit-bundle:
+    name: "Stage 6: Scientific Audit, 100s Full-HD Documentary & Master ZIP"
+    needs: [stage1-build-and-check, stage2b-val-merge, stage3d-opt-finalize, stage4f-zoom3-finalize, stage5d-prod-merge]
+    if: >-
+      always() &&
+      github.event_name == 'workflow_dispatch' &&
+      needs.stage3d-opt-finalize.result == 'success' &&
+      needs.stage5d-prod-merge.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - name: Install ffmpeg for 100s Full-HD 1080p Cinema Documentary
+        if: ${{ inputs.render_movie == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: plasma-nitriding-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - if: ${{ needs.stage2b-val-merge.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: stage2-validation-results
+          path: bundle/02_validation
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage3-optimization-results
+          path: bundle/03_optimization
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage4-production-results
+          path: bundle/04_production
+      - name: Assemble FINAL_REPORT.md & Verify 5-Reaction Conservation
+        run: |
+          python3 - <<'PY'
+          import csv, os
+          with open("bundle/04_production/ensemble_probabilities.csv") as f:
+              row = list(csv.DictReader(f))[0]
+          total_pct = sum(float(row[k]) for k in ["diffuse_pct","trap_pct","reflect_pct","deviate_pct","sputter_pct"])
+          assert abs(total_pct - 100.0) < 0.2, f"Probability conservation failed: {total_pct}%"
+          parts = ["# AISI 316L Plasma Nitriding v3.5 (3-Level 0.01-deg Parallel Angle Zoom) — Final Scientific Report\n"]
+          parts.append(f"- **Probability Sum Conservation Check:** `{total_pct:.2f}%` (**PASS**)\n")
+          if os.path.exists("bundle/04_production/angle_zoom_report.md"):
+              parts.append(open("bundle/04_production/angle_zoom_report.md").read())
+          if os.path.exists("bundle/02_validation/validation.md"):
+              parts.append("\n---\n" + open("bundle/02_validation/validation.md").read())
+          parts.append("\n---\n" + open("bundle/03_optimization/optimization_report.md").read())
+          parts.append("\n---\n## Stage 5 Optimal Production Summary\n```text\n" + open("bundle/04_production/summary.txt").read() + "\n```\n")
+          open("bundle/FINAL_REPORT.md", "w").write("\n".join(parts))
+          PY
+      - name: Render 100-Second Full-HD 1920x1080 7-Chapter Scientific Documentary MP4
+        if: ${{ inputs.render_movie == true }}
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l cinema \
+            --in-dir bundle \
+            --out bundle/05_cinema_100s_1080p \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --angle-deg "${{ needs.stage4f-zoom3-finalize.outputs.best_angle_deg }}"
+      - name: Package unified ZIP archive
+        run: cd bundle && zip -r ../PlasmaNitriding316L_v35_Zoom001_Master_Bundle.zip .
+      - name: Upload Direct 100s Full-HD Documentary Video Artifact
+        if: ${{ inputs.render_movie == true }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: PlasmaNitriding316L-Master-100s-1080p-MP4
+          path: |
+            bundle/05_cinema_100s_1080p/plasma_nitriding_full_process_100s.mp4
+            bundle/05_cinema_100s_1080p/cinema_ch*.png
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlasmaNitriding316L-v35-Zoom001-Master-Bundle
+          path: |
+            bundle/FINAL_REPORT.md
+            PlasmaNitriding316L_v35_Zoom001_Master_Bundle.zip
+          retention-days: 30
