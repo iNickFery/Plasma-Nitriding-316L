@@ -21,6 +21,8 @@ use crate::physics::{
 };
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 const MAX_DISP_PER_STEP_A: f64 = 0.018;
 const DT_MIN_FS: f64 = 0.001;
@@ -920,21 +922,49 @@ fn run_bunch_from_snapshot(
                 atom.pos += atom.vel * dt;
                 atom.pos.x = wrap_periodic(atom.pos.x, sim.lx);
                 atom.pos.y = wrap_periodic(atom.pos.y, sim.ly);
-                if atom.species.is_ion() && atom.pos.z < -3.0 {
+                // Deactivate particles that cleanly exit into the deep bulk (z < -3.0 for ions, z < -3.5 for knocked metal)
+                if (atom.species.is_ion() && atom.pos.z < -3.0)
+                    || (!atom.species.is_ion() && atom.pos.z < -3.5 && atom.vel.z < 0.0)
+                {
+                    atom.fixed = true;
+                    atom.active = false;
+                    atom.vel = Vec3::zero();
+                }
+                // Deactivate already-counted sputtered metal atoms once cleanly beyond R_CUT = 5.20 A in vacuum
+                // (strictly zero crystal force; prevents 30x dt slowdown & 1,000+ useless Verlet rebuilds!)
+                let sput_deactivate_z = if record_movie {
+                    sim.z_surface + 14.0
+                } else {
+                    sim.z_surface + 6.5
+                };
+                if !atom.species.is_ion()
+                    && atom.sputtered
+                    && atom.pos.z > sput_deactivate_z
+                    && atom.vel.z > 0.0
+                {
                     atom.fixed = true;
                     atom.active = false;
                     atom.vel = Vec3::zero();
                 }
             }
+            let ion_far_z = sim.z_surface + cfg.height_a.max(5.0) + 10.0;
             for tr in &mut trackers {
                 let ion = &sim.atoms[tr.atom_idx];
-                if ion.active && ion.pos.z > sim.z_surface + cfg.height_a.max(5.0) + 10.0 && ion.vel.z > 0.0 {
-                    tr.update(&sim);
-                    tr.locked_escape = Some(tr.current_outcome);
-                    let ion_m = &mut sim.atoms[tr.atom_idx];
-                    ion_m.active = false;
-                    ion_m.fixed = true;
-                    ion_m.vel = Vec3::zero();
+                if ion.active && ion.vel.z > 0.0 {
+                    let ke_z = kinetic_energy_ev(Species::N.mass_amu(), ion.vel.z * ion.vel.z);
+                    let guaranteed_escape = ion.pos.z > ion_far_z
+                        || (!record_movie
+                            && time_fs > 5.0
+                            && ion.pos.z > sim.z_surface + 7.5
+                            && ke_z > 2.0);
+                    if guaranteed_escape {
+                        tr.update(&sim);
+                        tr.locked_escape = Some(tr.current_outcome);
+                        let ion_m = &mut sim.atoms[tr.atom_idx];
+                        ion_m.active = false;
+                        ion_m.fixed = true;
+                        ion_m.vel = Vec3::zero();
+                    }
                 }
             }
 
@@ -963,6 +993,35 @@ fn run_bunch_from_snapshot(
         push_sample(target_t, &sim, &trackers, last_temp, &mut time_series);
         if record_movie {
             movie_frames.push(capture_movie_frame(&sim, &trackers, target_t, last_temp));
+        } else if bunch_size > 1 && target_t >= 65.0 && sample_idx < n_samples {
+            // Exact physical quiescence check: all ions finished/thermalized (<1 eV) & all metal recoils <1.5 eV
+            let ions_quiescent = trackers.iter().all(|tr| {
+                let ion = &sim.atoms[tr.atom_idx];
+                !ion.active
+                    || (ion.pos.z <= sim.z_surface + 0.5
+                        && kinetic_energy_ev(Species::N.mass_amu(), ion.vel.norm_sq()) < 1.0)
+            });
+            if ions_quiescent {
+                let mut max_sub_ke = 0.0_f64;
+                for sub in &sim.atoms[..sim.substrate_count] {
+                    if sub.active && !sub.fixed && !sub.sputtered {
+                        let ke = kinetic_energy_ev(sub.species.mass_amu(), sub.vel.norm_sq());
+                        if ke > max_sub_ke {
+                            max_sub_ke = ke;
+                        }
+                    }
+                }
+                if max_sub_ke < 1.5 {
+                    if let Some(last_st) = time_series.last().cloned() {
+                        for rem_idx in (sample_idx + 1)..=n_samples {
+                            let mut st_copy = last_st.clone();
+                            st_copy.time_fs = (rem_idx as f64) * sample_interval;
+                            time_series.push(st_copy);
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -1111,6 +1170,11 @@ pub fn run_ensemble(
         bunch_sizes.push(remainder);
     }
 
+    let n_total_bunches = bunch_sizes.len();
+    let done_bunches = AtomicUsize::new(0);
+    let t_ens0 = Instant::now();
+    let step_log = (n_total_bunches / 4).max(1);
+
     let results: Vec<BunchResult> = bunch_sizes
         .into_par_iter()
         .enumerate()
@@ -1120,7 +1184,7 @@ pub fn run_ensemble(
                 .wrapping_add((b_idx as u64 + 1).wrapping_mul(1_047_293))
                 .wrapping_add(angle_deg.to_bits().wrapping_mul(31))
                 .wrapping_add(azimuth_deg.to_bits().wrapping_mul(17));
-            run_bunch_from_snapshot(
+            let res = run_bunch_from_snapshot(
                 cfg,
                 snap,
                 pairs,
@@ -1131,7 +1195,19 @@ pub fn run_ensemble(
                 b_seed,
                 true,
                 false,
-            )
+            );
+            let done = done_bunches.fetch_add(1, Ordering::Relaxed) + 1;
+            if n_total_bunches >= 20 && (done.is_multiple_of(step_log) || done == n_total_bunches) {
+                println!(
+                    "    [Ensemble {:.2} deg] {}/{} bunches ({:.0}%) in {:.1} s",
+                    angle_deg,
+                    done,
+                    n_total_bunches,
+                    100.0 * done as f64 / n_total_bunches as f64,
+                    t_ens0.elapsed().as_secs_f64()
+                );
+            }
+            res
         })
         .collect();
 
@@ -1533,21 +1609,33 @@ pub fn run_independent_trial(
                 atom.fixed = true;
                 atom.active = false;
                 atom.vel = Vec3::zero();
+            } else if !atom.species.is_ion()
+                && ((atom.pos.z < -3.5 && atom.vel.z < 0.0)
+                    || (atom.sputtered && atom.pos.z > sim.z_surface + 6.5 && atom.vel.z > 0.0))
+            {
+                atom.fixed = true;
+                atom.active = false;
+                atom.vel = Vec3::zero();
             }
         }
 
         // Lock outcome & velocity vector if ion escapes cleanly above the surface
         {
             let ion = &sim.atoms[atom_idx];
-            if ion.active && ion.pos.z > sim.z_surface + cfg.height_a.max(5.0) + 10.0 && ion.vel.z > 0.0 {
-                escape_vel_hat = Some(ion.vel.normalized());
-                escape_ke_ev = Some(kinetic_energy_ev(Species::N.mass_amu(), ion.vel.norm_sq()));
-                trackers[0].update(&sim);
-                trackers[0].locked_escape = Some(trackers[0].current_outcome);
-                let ion_m = &mut sim.atoms[atom_idx];
-                ion_m.active = false;
-                ion_m.fixed = true;
-                ion_m.vel = Vec3::zero();
+            if ion.active && ion.vel.z > 0.0 {
+                let ke_z = kinetic_energy_ev(Species::N.mass_amu(), ion.vel.z * ion.vel.z);
+                let guaranteed_escape = ion.pos.z > sim.z_surface + cfg.height_a.max(5.0) + 10.0
+                    || (time_fs > 5.0 && ion.pos.z > sim.z_surface + 7.5 && ke_z > 2.0);
+                if guaranteed_escape {
+                    escape_vel_hat = Some(ion.vel.normalized());
+                    escape_ke_ev = Some(kinetic_energy_ev(Species::N.mass_amu(), ion.vel.norm_sq()));
+                    trackers[0].update(&sim);
+                    trackers[0].locked_escape = Some(trackers[0].current_outcome);
+                    let ion_m = &mut sim.atoms[atom_idx];
+                    ion_m.active = false;
+                    ion_m.fixed = true;
+                    ion_m.vel = Vec3::zero();
+                }
             }
         }
 
@@ -1588,6 +1676,24 @@ pub fn run_independent_trial(
             }
             if recoils > max_recoil_atoms {
                 max_recoil_atoms = recoils;
+            }
+            if time_fs >= 65.0 {
+                let ion = &sim.atoms[atom_idx];
+                let ion_done = !ion.active
+                    || (ion.pos.z <= sim.z_surface + 0.5
+                        && kinetic_energy_ev(Species::N.mass_amu(), ion.vel.norm_sq()) < 1.0);
+                if ion_done {
+                    let mut max_sub_ke = 0.0_f64;
+                    for sub in &sim.atoms[..sim.substrate_count] {
+                        if sub.active && !sub.fixed && !sub.sputtered {
+                            max_sub_ke = max_sub_ke
+                                .max(kinetic_energy_ev(sub.species.mass_amu(), sub.vel.norm_sq()));
+                        }
+                    }
+                    if max_sub_ke < 1.5 {
+                        break;
+                    }
+                }
             }
         }
     }
