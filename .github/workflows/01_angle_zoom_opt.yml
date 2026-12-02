@@ -123,9 +123,25 @@ jobs:
           path: target/release/plasma_nitriding_316l
           retention-days: 3
 
+  gate-val:
+    name: "Stagger Gate 1 (15s -> Queue Validation after 8D DoE)"
+    needs: [build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Stagger 15s so opt-doe-matrix grabs runners first
+        run: |
+          if [ "${{ inputs.run_optimization }}" = "true" ]; then
+            echo "Staggering 15s so opt-doe-matrix (20 jobs) launches first..."
+            sleep 15
+          else
+            echo "Optimization skipped; releasing val-matrix immediately."
+          fi
+
   val-matrix:
     name: "Validation [Runner ${{ matrix.label }} | 46k Atoms]"
-    needs: [build-and-check]
+    needs: [build-and-check, gate-val]
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_validation == true }}
     runs-on: ubuntu-latest
     timeout-minutes: 359
@@ -338,9 +354,25 @@ jobs:
           path: res_opt/
           retention-days: 30
 
+  gate-zoom1:
+    name: "Stagger Gate 2 (15s -> Queue Angle Zoom L1 after Validation)"
+    needs: [build-and-check, gate-val]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Stagger 15s so val-matrix queues ahead of zoom1-matrix
+        run: |
+          if [ "${{ inputs.run_validation }}" = "true" ]; then
+            echo "Staggering 15s so val-matrix (8 jobs) queues ahead of zoom1-matrix..."
+            sleep 15
+          else
+            echo "Validation skipped; releasing zoom1-matrix immediately."
+          fi
+
   zoom1-matrix:
     name: "Zoom L1 [1.00 deg | ${{ matrix.angle }} deg | 46k Atoms]"
-    needs: [build-and-check]
+    needs: [build-and-check, gate-zoom1]
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     timeout-minutes: 359
