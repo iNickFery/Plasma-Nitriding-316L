@@ -1,4 +1,4 @@
-//! Closed-Loop MD-Calibrated 8D Global Process Optimizer (v4.0):
+//! Closed-Loop MD-Calibrated 8D Global Process Optimizer (v4.1):
 //! Optimizes ALL 8 coupled plasma-reactor & crystallographic parameters simultaneously:
 //!   0: `angle_deg`    (0.0 .. 20.0 deg)  — Polar incident angle (focused on optimal channeling window)
 //!   1: `azimuth_deg`  (0.0 .. 45.0 deg)  — Azimuthal crystal orientation plane ([101] .. [111])
@@ -943,7 +943,7 @@ fn write_final_optimization_artifacts(
         let mut md = BufWriter::new(File::create(format!("{out_dir}/optimization_report.md"))?);
         writeln!(
             md,
-            "# AISI 316L Plasma Nitriding v4.0 — Closed-Loop 8D RBF + 8D L-SHADE Optimization Report\n"
+            "# AISI 316L Plasma Nitriding v4.1 — Closed-Loop 8D RBF + 8D L-SHADE Optimization Report\n"
         )?;
         writeln!(
             md,

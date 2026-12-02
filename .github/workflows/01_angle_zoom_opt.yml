@@ -67,7 +67,7 @@ env:
 
 jobs:
   build-and-check:
-    name: "Build (Rust 1.100 AVX2+LTO-fat) & 19 Ultra-Precision Physics Self-Tests"
+    name: "Build (Rust 1.100 AVX2+LTO-fat) & 20 Ultra-HPC Zero-Loss Physics Self-Tests"
     runs-on: ubuntu-latest
     timeout-minutes: 359
     outputs:
@@ -87,7 +87,7 @@ jobs:
         run: cargo clippy --all-targets
       - name: Build AVX2+LTO-fat release binary
         run: cargo build --release
-      - name: Run 19-test ultra-precision physics & true 1:1 atomic radii self-test suite
+      - name: Run 20-test ultra-HPC zero-loss physics & true 1:1 atomic radii self-test suite
         run: |
           set -euo pipefail
           ./target/release/plasma_nitriding_316l check --threads "$(nproc)" | tee check_report.txt
@@ -111,7 +111,7 @@ jobs:
       - name: Publish Self-Test Summary
         run: |
           {
-            echo "## WF01: Build & 19 Ultra-Precision Physics Self-Tests"
+            echo "## WF01: Build & 20 Ultra-HPC Zero-Loss Physics Self-Tests"
             echo '```text'
             cat check_report.txt
             echo '```'

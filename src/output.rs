@@ -182,7 +182,7 @@ pub fn write_summary(
     elapsed_s: f64,
 ) -> IoResult<()> {
     let mut f = BufWriter::new(File::create(format!("{dir}/summary.txt"))?);
-    writeln!(f, "AISI 316L Plasma Nitriding Atomistic MD Studio v4.0 (Many-Body EAM-ZBL)")?;
+    writeln!(f, "AISI 316L Plasma Nitriding Atomistic MD Studio v4.1 (Many-Body EAM-ZBL)")?;
     writeln!(f, "==========================================================================")?;
     writeln!(
         f,

@@ -86,7 +86,7 @@ env:
 
 jobs:
   build:
-    name: "Build, 19 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    name: "Build, 20 Self-Tests & Auto-Fetch WF01 Locked Parameters"
     runs-on: ubuntu-latest
     timeout-minutes: 359
     outputs:

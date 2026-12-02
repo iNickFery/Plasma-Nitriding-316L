@@ -10,7 +10,7 @@
 use crate::classifier::{IonOutcome, binomial_se_pct};
 use crate::config::Config;
 use crate::physics::PairTable;
-use crate::solver::{SingleTrialRecord, equilibrate_substrate, run_independent_trial_from_snapshot};
+use crate::solver::{CellList, SingleTrialRecord, equilibrate_substrate, run_independent_trial_from_snapshot_with_cells};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -64,22 +64,32 @@ pub fn run_trials_batch(cfg: &Config) -> Res {
     let trial_ids: Vec<usize> = (start_id..=end_id).collect();
     let done_cnt = AtomicUsize::new(0);
     let step_log = (count / 4).max(1);
+    let max_a = batch_snap.sim.atoms.len() + 8;
     let mut records: Vec<SingleTrialRecord> = trial_ids
         .into_par_iter()
-        .map(|tid| {
-            let rec = run_independent_trial_from_snapshot(&trial_cfg, &batch_snap, &pairs, tid);
-            let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
-            if done.is_multiple_of(step_log) || done == count {
-                println!(
-                    "    [Trials #{start_id}..=#{end_id}] {done}/{count} ({:.0}%) in {:.1} s | last #{tid} -> {} (depth={:.1} A)",
-                    100.0 * done as f64 / count as f64,
-                    t0.elapsed().as_secs_f64(),
-                    rec.outcome.label(),
-                    rec.max_depth_a
+        .map_init(
+            || CellList::new(batch_snap.sim.lx, batch_snap.sim.ly, batch_snap.sim.lz, max_a),
+            |cells, tid| {
+                let rec = run_independent_trial_from_snapshot_with_cells(
+                    &trial_cfg,
+                    &batch_snap,
+                    cells,
+                    &pairs,
+                    tid,
                 );
-            }
-            rec
-        })
+                let done = done_cnt.fetch_add(1, Ordering::Relaxed) + 1;
+                if done.is_multiple_of(step_log) || done == count {
+                    println!(
+                        "    [Trials #{start_id}..=#{end_id}] {done}/{count} ({:.0}%) in {:.1} s | last #{tid} -> {} (depth={:.1} A)",
+                        100.0 * done as f64 / count as f64,
+                        t0.elapsed().as_secs_f64(),
+                        rec.outcome.label(),
+                        rec.max_depth_a
+                    );
+                }
+                rec
+            },
+        )
         .collect();
     records.sort_by_key(|r| r.trial_id);
 

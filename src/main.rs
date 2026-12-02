@@ -26,7 +26,7 @@ fn run_full_pipeline(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let pairs = PairTable::new();
 
     println!("============================================================================");
-    println!("  AISI 316L Plasma Nitriding MD Studio v4.0 (Many-Body EAM-ZBL | Rust 1.100)");
+    println!("  AISI 316L Plasma Nitriding MD Studio v4.1 (Many-Body EAM-ZBL | Rust 1.100)");
     println!("============================================================================");
     println!(
         "  Crystal   : {} atoms ({}x{}x{} FCC | 70% Fe, 18% Cr, 12% Ni)",

@@ -1,4 +1,4 @@
-//! 18-Test Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
+//! 20-Test Ultra-HPC Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
 //! 1. Exact 1440-atom FCC AISI 316L stoichiometry & supercell dimensions
 //! 2. Exact analytic vs finite-difference derivatives for Many-Body EAM-ZBL & ZBL-Morse
 //! 3. Genuine Many-Body Metallic Bonding: Positive Cauchy pressure (C12 - C44 > 0) & mechanical stability
@@ -28,12 +28,12 @@ use crate::physics::{
 };
 use crate::solver::{
     CellList, apply_thermostat, compute_forces_and_pe, equilibrate_substrate, run_independent_trial,
-    compute_adaptive_dt_fs, run_single_ion, substrate_temperature_k,
+    RespaStepPolicy, advance_respa_macro_step, compute_adaptive_dt_fs, run_single_ion, substrate_temperature_k,
 };
 use crate::trials::wilson_95_ci_pct;
 
 pub fn run_self_tests(base_cfg: &Config) -> bool {
-    println!("Running plasma_nitriding_316l v4.0 physics & numerics self-test (19 tests)...");
+    println!("Running plasma_nitriding_316l v4.1 physics & numerics self-test (20 tests)...");
     let pairs = PairTable::new();
     let mut all_ok = true;
 
@@ -526,13 +526,13 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
         }
     }
     let (v_rebuilds, v_evals) = c_nve.verlet_stats();
-    let t14_ok = max_phi_err < 1.0e-11
-        && max_f_err < 5.0e-9
-        && max_psi_err < 1.0e-11
+    let t14_ok = max_phi_err < 1.0e-12
+        && max_f_err < 5.0e-10
+        && max_psi_err < 1.0e-12
         && v_rebuilds > 0
         && v_rebuilds * 8 < v_evals;
     println!(
-        "  [{}] Test 14 - Cubic Hermite r^2 spline & Verlet audit: max |dPhi|={:.2e} eV, |dF|={:.2e} eV/A | Verlet rebuilds={}/{}",
+        "  [{}] Test 14 - 768-bin Quintic Hermite r^2 spline (504 KB L2) & Verlet audit: max |dPhi|={:.2e} eV, |dF|={:.2e} eV/A | Verlet rebuilds={}/{}",
         if t14_ok { "PASS" } else { "FAIL" },
         max_phi_err,
         max_f_err,
@@ -682,10 +682,105 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
     );
     all_ok &= t19_ok;
 
+    // Test 20: Symplectic Active-Zone r-RESPA vs Global-dt Reference Exactness on 10 keV 3D Impact Cascade
+    let mut sim_ref = build_steel_316l(4, 4, 6, 777, 300.0);
+    let ion_start = Vec3::new(0.5 * sim_ref.lx + 0.65, 0.5 * sim_ref.ly + 0.40, sim_ref.z_surface + 3.0);
+    let ang_rad = 12.0_f64.to_radians();
+    let ion_vel0 = Vec3::new(ang_rad.sin(), 0.0, -ang_rad.cos()) * ion_speed_from_voltage_kv(10.0);
+    sim_ref.atoms.push(Atom {
+        species: Species::N,
+        pos: ion_start,
+        init_pos: ion_start,
+        vel: ion_vel0,
+        force: Vec3::zero(),
+        fixed: false,
+        thermostat_zone: false,
+        sputtered: false,
+        active: true,
+    });
+    let mut sim_respa = sim_ref.clone();
+    let ion_i20 = sim_ref.atoms.len() - 1;
+    let t_cmp = 4.0_f64;
+
+    // 20a: Global-dt NVE reference
+    let mut c_ref = CellList::new(sim_ref.lx, sim_ref.ly, sim_ref.lz, sim_ref.atoms.len());
+    let pe_r0 = compute_forces_and_pe(&mut sim_ref, &mut c_ref, &pairs, false);
+    let ke_r0: f64 = sim_ref.atoms.iter().filter(|a| a.active && !a.fixed)
+        .map(|a| kinetic_energy_ev(a.species.mass_amu(), a.vel.norm_sq())).sum();
+    let e_r0 = pe_r0 + ke_r0;
+    let mut t_g = 0.0_f64;
+    let mut pe_g1 = pe_r0;
+    while t_g < t_cmp - 1e-12 {
+        let dt_g = compute_adaptive_dt_fs(&sim_ref).min(t_cmp - t_g);
+        let h_g = 0.5 * dt_g;
+        for a in &mut sim_ref.atoms {
+            if !a.active || a.fixed { continue; }
+            let im = FORCE_TO_ACCEL / a.species.mass_amu();
+            a.vel += a.force * (im * h_g);
+            a.pos += a.vel * dt_g;
+            a.pos.x = wrap_periodic(a.pos.x, sim_ref.lx);
+            a.pos.y = wrap_periodic(a.pos.y, sim_ref.ly);
+        }
+        pe_g1 = compute_forces_and_pe(&mut sim_ref, &mut c_ref, &pairs, false);
+        for a in &mut sim_ref.atoms {
+            if !a.active || a.fixed { continue; }
+            let im = FORCE_TO_ACCEL / a.species.mass_amu();
+            a.vel += a.force * (im * h_g);
+        }
+        t_g += dt_g;
+    }
+    let (_, evals_global) = c_ref.verlet_stats();
+
+    // 20b: Symplectic Active-Zone r-RESPA NVE
+    let mut c_rsp = CellList::new(sim_respa.lx, sim_respa.ly, sim_respa.lz, sim_respa.atoms.len());
+    let mut pe_rsp1 = compute_forces_and_pe(&mut sim_respa, &mut c_rsp, &pairs, false);
+    let mut t_r = 0.0_f64;
+    let mut empty_tr: [crate::classifier::IonTracker; 0] = [];
+    let mut empty_sp = crate::classifier::SputterEvents::default();
+    let mut d_vh = None;
+    let mut d_ke = None;
+    let pol20 = RespaStepPolicy {
+        enable_stopping: false,
+        use_par: false,
+        record_movie: false,
+        apply_thermo: false,
+        deactivate_escaped_ions: false,
+    };
+    while t_r < t_cmp - 1e-12 {
+        let rem = (t_cmp - t_r).min(0.25);
+        let (dt_adv, _, pe_now) = advance_respa_macro_step(
+            &mut sim_respa, &mut c_rsp, &pairs, &mut empty_tr, base_cfg, pol20, rem, t_r,
+            &mut empty_sp, &mut d_vh, &mut d_ke,
+        );
+        pe_rsp1 = pe_now;
+        t_r += dt_adv;
+    }
+    let (_, evals_respa) = c_rsp.verlet_stats();
+    let ke_rsp1: f64 = sim_respa.atoms.iter().filter(|a| a.active && !a.fixed)
+        .map(|a| kinetic_energy_ev(a.species.mass_amu(), a.vel.norm_sq())).sum();
+    let respa_drift_pct = ((pe_rsp1 + ke_rsp1 - e_r0) / e_r0.abs()).abs() * 100.0;
+    let ion_dr = min_image_delta(sim_respa.atoms[ion_i20].pos, sim_ref.atoms[ion_i20].pos, sim_ref.lx, sim_ref.ly).norm();
+    let ion_ke_g = kinetic_energy_ev(Species::N.mass_amu(), sim_ref.atoms[ion_i20].vel.norm_sq());
+    let ion_ke_r = kinetic_energy_ev(Species::N.mass_amu(), sim_respa.atoms[ion_i20].vel.norm_sq());
+    let ion_dke = (ion_ke_r - ion_ke_g).abs();
+    let _ = pe_g1;
+    let t20_ok = respa_drift_pct < 0.05 && ion_dr < 0.02 && ion_dke < 5.0 && evals_respa * 10 < evals_global;
+    println!(
+        "  [{}] Test 20 - Symplectic r-RESPA vs Global-dt (10 keV 3D): |dr_ion|={:.4} A, |dKE|={:.2} eV, NVE drift={:.4}% | full evals {}/{} ({:.1}x fewer!)",
+        if t20_ok { "PASS" } else { "FAIL" },
+        ion_dr,
+        ion_dke,
+        respa_drift_pct,
+        evals_respa,
+        evals_global,
+        evals_global as f64 / evals_respa.max(1) as f64
+    );
+    all_ok &= t20_ok;
+
     println!(
         "Self-test result: {}",
         if all_ok {
-            "ALL 19 TESTS PASSED"
+            "ALL 20 TESTS PASSED"
         } else {
             "FAILED"
         }
