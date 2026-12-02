@@ -1,0 +1,370 @@
+name: "03 | 10,000-Ion Parallel Ensemble + Dose [Auto-Linked to WF01 | 10x10x115 = 46,000 Atoms]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      angle_deg:
+        description: "Polar angle in deg, or 'auto' to auto-fetch locked 0.01-deg winner from WF01"
+        required: true
+        default: "auto"
+        type: string
+      voltage_kv:
+        description: "Bias voltage in kV, or 'auto' to auto-fetch from WF01"
+        required: true
+        default: "auto"
+        type: string
+      cells_x:
+        description: "FCC X cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_y:
+        description: "FCC Y cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_z:
+        description: "FCC Z cells, or 'auto' to auto-fetch from WF01 (default 115 -> 46,000 atoms)"
+        required: true
+        default: "auto"
+        type: string
+      azimuth_deg:
+        description: "Azimuthal angle (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      temp_k:
+        description: "Target crystal temp (K), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      height_a:
+        description: "Initial injection gap (A), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      tilt_y_deg:
+        description: "Secondary Y-axis tilt (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      beam_div_deg:
+        description: "Plasma beam divergence cone (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      bunch_size:
+        description: "Concurrent N+ ions per micro-bunch (default: 40 on 10x10 surface)"
+        required: true
+        default: "40"
+        type: string
+      dose_ions:
+        description: "Sequential cumulative-dose ions on 46,000-atom crystal (0 to skip)"
+        required: true
+        default: "60"
+        type: string
+      render_video:
+        description: "Render 4-panel animated 10,000-ion dashboard MP4 & GIF"
+        required: true
+        default: true
+        type: boolean
+      wf01_run_id:
+        description: "Optional specific WF01 Run ID (leave blank to auto-pick latest successful WF01)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  build:
+    name: "Build, 19 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      angle_deg: ${{ steps.resolve.outputs.angle_deg }}
+      azimuth_deg: ${{ steps.resolve.outputs.azimuth_deg }}
+      voltage_kv: ${{ steps.resolve.outputs.voltage_kv }}
+      temp_k: ${{ steps.resolve.outputs.temp_k }}
+      height_a: ${{ steps.resolve.outputs.height_a }}
+      tilt_y_deg: ${{ steps.resolve.outputs.tilt_y_deg }}
+      beam_div_deg: ${{ steps.resolve.outputs.beam_div_deg }}
+      cells_x: ${{ steps.resolve.outputs.cells_x }}
+      cells_y: ${{ steps.resolve.outputs.cells_y }}
+      cells_z: ${{ steps.resolve.outputs.cells_z }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Auto-resolve parameters from latest successful WF01 (or manual override)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_WF01_RUN_ID: ${{ inputs.wf01_run_id }}
+          IN_ANGLE_DEG: ${{ inputs.angle_deg }}
+          IN_AZIMUTH_DEG: ${{ inputs.azimuth_deg }}
+          IN_VOLTAGE_KV: ${{ inputs.voltage_kv }}
+          IN_TEMP_K: ${{ inputs.temp_k }}
+          IN_HEIGHT_A: ${{ inputs.height_a }}
+          IN_TILT_Y_DEG: ${{ inputs.tilt_y_deg }}
+          IN_BEAM_DIV_DEG: ${{ inputs.beam_div_deg }}
+          IN_CELLS_X: ${{ inputs.cells_x }}
+          IN_CELLS_Y: ${{ inputs.cells_y }}
+          IN_CELLS_Z: ${{ inputs.cells_z }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def is_auto(val: str) -> bool:
+              return (val or "").strip().lower() in ("", "auto")
+
+          defaults = {
+              "angle_deg": "3.29",
+              "azimuth_deg": "0.0",
+              "voltage_kv": "10.0",
+              "temp_k": "300.0",
+              "height_a": "5.0",
+              "tilt_y_deg": "0.0",
+              "beam_div_deg": "1.6",
+              "cells_x": "10",
+              "cells_y": "10",
+              "cells_z": "115",
+          }
+
+          req_run = (os.environ.get("IN_WF01_RUN_ID") or "").strip()
+          fetched = {}
+          src_run = "defaults (no prior WF01 wf01-locked-params artifact found)"
+
+          run_ids = []
+          if req_run:
+              run_ids = [req_run]
+          else:
+              cmd = [
+                  "gh", "run", "list",
+                  "--workflow", "01_angle_zoom_opt.yml",
+                  "--status", "success",
+                  "--limit", "20",
+                  "--json", "databaseId,event",
+              ]
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              if p.returncode == 0 and p.stdout.strip():
+                  try:
+                      runs = json.loads(p.stdout)
+                      # Prioritize workflow_dispatch runs (push runs only do build-and-check)
+                      runs.sort(key=lambda r: (0 if r.get("event") == "workflow_dispatch" else 1))
+                      run_ids = [str(r["databaseId"]) for r in runs if r.get("databaseId")]
+                  except Exception as e:
+                      print("Warning parsing gh run list:", e)
+
+          os.makedirs("wf01_params", exist_ok=True)
+          for rid in run_ids:
+              dl = subprocess.run(
+                  ["gh", "run", "download", rid, "-n", "wf01-locked-params", "-D", "wf01_params"],
+                  capture_output=True, text=True
+              )
+              jp = os.path.join("wf01_params", "locked_params.json")
+              if dl.returncode == 0 and os.path.exists(jp):
+                  fetched = json.load(open(jp))
+                  src_run = f"WF01 Run #{rid} (auto-fetched)"
+                  print(f"Auto-loaded locked_params.json from WF01 Run #{rid}:", fetched)
+                  break
+
+          resolved = {}
+          for key, dval in defaults.items():
+              in_val = (os.environ.get(f"IN_{key.upper()}") or "").strip()
+              if not is_auto(in_val):
+                  resolved[key] = in_val
+              elif key in fetched and str(fetched[key]).strip():
+                  resolved[key] = str(fetched[key]).strip()
+              else:
+                  resolved[key] = dval
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for k, v in resolved.items():
+                  out.write(f"{k}={v}\n")
+              out.write(f"source_info={src_run}\n")
+
+          n_atoms = int(resolved["cells_x"]) * int(resolved["cells_y"]) * int(resolved["cells_z"]) * 4
+          summary = (
+              f"### Auto-Linked Operating Parameters (`{src_run}`)\n"
+              f"- **Crystal:** `{resolved['cells_x']}x{resolved['cells_y']}x{resolved['cells_z']}` = **{n_atoms:,} atoms** (`{int(resolved['cells_z'])*0.359:.2f} nm` deep)\n"
+              f"- **Incident Angle:** `{resolved['angle_deg']} deg` | **Azimuth:** `{resolved['azimuth_deg']} deg` | **Tilt-Y:** `{resolved['tilt_y_deg']} deg`\n"
+              f"- **Bias Voltage:** `-{resolved['voltage_kv']} kV` | **Temp:** `{resolved['temp_k']} K` | **Gap:** `{resolved['height_a']} A` | **Beam Div:** `{resolved['beam_div_deg']} deg`\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(summary)
+          print(summary)
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: ./target/release/plasma_nitriding_316l check --threads "$(nproc)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf03-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 3
+
+  ensemble-10k-matrix:
+    name: "10k Ensemble [Shard ${{ matrix.tag }}/20]: 500 Ions | 46k Atoms"
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, tag: "00" }
+          - { id: 1, tag: "01" }
+          - { id: 2, tag: "02" }
+          - { id: 3, tag: "03" }
+          - { id: 4, tag: "04" }
+          - { id: 5, tag: "05" }
+          - { id: 6, tag: "06" }
+          - { id: 7, tag: "07" }
+          - { id: 8, tag: "08" }
+          - { id: 9, tag: "09" }
+          - { id: 10, tag: "10" }
+          - { id: 11, tag: "11" }
+          - { id: 12, tag: "12" }
+          - { id: 13, tag: "13" }
+          - { id: 14, tag: "14" }
+          - { id: 15, tag: "15" }
+          - { id: 16, tag: "16" }
+          - { id: 17, tag: "17" }
+          - { id: 18, tag: "18" }
+          - { id: 19, tag: "19" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf03-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l ensemble-part \
+            --case-id "${{ matrix.id }}" \
+            --out "shard_${{ matrix.tag }}" \
+            --threads "$(nproc)" \
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}" \
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}" \
+            --angle-deg "${{ needs.build.outputs.angle_deg }}" \
+            --azimuth-deg "${{ needs.build.outputs.azimuth_deg }}" \
+            --tilt-y-deg "${{ needs.build.outputs.tilt_y_deg }}" \
+            --beam-div-deg "${{ needs.build.outputs.beam_div_deg }}" \
+            --height-a "${{ needs.build.outputs.height_a }}" \
+            --temp-k "${{ needs.build.outputs.temp_k }}" \
+            --bunch-size "${{ inputs.bunch_size }}" \
+            --ensemble-ions 500
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf03-shard-${{ matrix.tag }}
+          path: shard_${{ matrix.tag }}/
+          retention-days: 14
+
+  cumulative-dose:
+    name: "Sequential Cumulative Dose [46k Atoms]"
+    needs: [build]
+    if: ${{ inputs.dose_ions != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf03-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l dose \
+            --out out_dose \
+            --threads "$(nproc)" \
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}" \
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}" \
+            --angle-deg "${{ needs.build.outputs.angle_deg }}" \
+            --azimuth-deg "${{ needs.build.outputs.azimuth_deg }}" \
+            --tilt-y-deg "${{ needs.build.outputs.tilt_y_deg }}" \
+            --height-a "${{ needs.build.outputs.height_a }}" \
+            --temp-k "${{ needs.build.outputs.temp_k }}" \
+            --dose-ions "${{ inputs.dose_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf03-dose
+          path: out_dose/
+          retention-days: 14
+
+  merge-10k:
+    name: "Merge 20 Shards (10,000 Ions) + Depth Profile + Q1 Plots + Anim Video"
+    needs: [build, ensemble-10k-matrix, cumulative-dose]
+    if: always() && needs.ensemble-10k-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - name: Install ffmpeg for 4-panel animated dashboard MP4
+        if: ${{ inputs.render_video == true }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf03-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf03-shard-*
+          path: all_shards
+          merge-multiple: false
+      - if: ${{ needs.cumulative-dose.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: wf03-dose
+          path: part_dose
+      - run: |
+          set -euo pipefail
+          mkdir -p bundle/10k_ensemble_46k
+          ARGS=(
+            merge-ensemble
+            --in-dir all_shards
+            --out bundle/10k_ensemble_46k
+            --threads "$(nproc)"
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}"
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}"
+            --angle-deg "${{ needs.build.outputs.angle_deg }}"
+            --bunch-size "${{ inputs.bunch_size }}"
+          )
+          if [ "${{ inputs.render_video }}" != "true" ]; then
+            ARGS+=(--no-movie)
+          fi
+          ./target/release/plasma_nitriding_316l "${ARGS[@]}"
+          if [ -f part_dose/dose_evolution.csv ]; then
+            cp -f part_dose/dose_evolution.csv bundle/10k_ensemble_46k/
+            ./target/release/plasma_nitriding_316l plot --out bundle/10k_ensemble_46k --threads "$(nproc)"
+          fi
+          python3 - <<'PY'
+          import csv, os
+          with open("bundle/10k_ensemble_46k/ensemble_probabilities.csv") as f:
+              row = list(csv.DictReader(f))[0]
+          tot = int(row["total_ions"])
+          psum = sum(float(row[k]) for k in ["diffuse_pct","trap_pct","reflect_pct","deviate_pct","sputter_pct"])
+          assert tot == 10000, f"Expected 10,000 ions, got {tot}"
+          assert abs(psum - 100.0) < 0.05, f"Sum mismatch: {psum}"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("## WF03: 10,000-Ion Parallel Ensemble on 46,000-Atom Crystal (PASS)\n```text\n")
+              s.write(open("bundle/10k_ensemble_46k/summary.txt").read())
+              s.write("\n```\n")
+          print(f"VERIFIED 10,000 / 10,000 IONS | sum(P) = {psum:.3f}%")
+          PY
+      - run: cd bundle && zip -r ../WF03_46k_10kEnsemble_Bundle.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WF03-46k-10kEnsemble-Bundle
+          path: |
+            bundle/10k_ensemble_46k/summary.txt
+            WF03_46k_10kEnsemble_Bundle.zip
+          retention-days: 30

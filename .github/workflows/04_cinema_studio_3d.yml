@@ -1,0 +1,398 @@
+name: "04 | True 1:1 Scale 3D Video Studio & 5-Min Multi-Angle Documentary [Auto-Linked to WF01+02+03]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      angle_deg:
+        description: "Polar angle in deg, or 'auto' to auto-fetch locked 0.01-deg winner from WF01"
+        required: true
+        default: "auto"
+        type: string
+      voltage_kv:
+        description: "Bias voltage in kV, or 'auto' to auto-fetch from WF01"
+        required: true
+        default: "auto"
+        type: string
+      cells_x:
+        description: "FCC X cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_y:
+        description: "FCC Y cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_z:
+        description: "FCC Z cells, or 'auto' to auto-fetch from WF01 (default 115 -> 46,000 atoms)"
+        required: true
+        default: "auto"
+        type: string
+      azimuth_deg:
+        description: "Azimuthal angle (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      temp_k:
+        description: "Target crystal temp (K), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      height_a:
+        description: "Initial injection gap (A), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      tilt_y_deg:
+        description: "Secondary Y-axis tilt (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      movie_duration_fs:
+        description: "3D single-ion video physical duration in fs (default: 240.0 fs)"
+        required: true
+        default: "240.0"
+        type: string
+      movie_frames:
+        description: "Uniform 3D movie frames @ 30 FPS (360 frames = 12.0s HD video)"
+        required: true
+        default: "360"
+        type: string
+      seed:
+        description: "Deterministic PRNG seed (change to inspect a different impact site)"
+        required: true
+        default: "20261201"
+        type: string
+      render_documentary_5min:
+        description: "Also render 5-Minute (300s) Full-HD 1920x1080 Multi-Angle Documentary auto-populated with WF01+WF02+WF03 data"
+        required: true
+        default: true
+        type: boolean
+      wf01_run_id:
+        description: "Optional specific WF01 Run ID (leave blank to auto-pick latest successful WF01)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  build:
+    name: "Build, 19 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      angle_deg: ${{ steps.resolve.outputs.angle_deg }}
+      azimuth_deg: ${{ steps.resolve.outputs.azimuth_deg }}
+      voltage_kv: ${{ steps.resolve.outputs.voltage_kv }}
+      temp_k: ${{ steps.resolve.outputs.temp_k }}
+      height_a: ${{ steps.resolve.outputs.height_a }}
+      tilt_y_deg: ${{ steps.resolve.outputs.tilt_y_deg }}
+      cells_x: ${{ steps.resolve.outputs.cells_x }}
+      cells_y: ${{ steps.resolve.outputs.cells_y }}
+      cells_z: ${{ steps.resolve.outputs.cells_z }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Auto-resolve parameters from latest successful WF01 (or manual override)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_WF01_RUN_ID: ${{ inputs.wf01_run_id }}
+          IN_ANGLE_DEG: ${{ inputs.angle_deg }}
+          IN_AZIMUTH_DEG: ${{ inputs.azimuth_deg }}
+          IN_VOLTAGE_KV: ${{ inputs.voltage_kv }}
+          IN_TEMP_K: ${{ inputs.temp_k }}
+          IN_HEIGHT_A: ${{ inputs.height_a }}
+          IN_TILT_Y_DEG: ${{ inputs.tilt_y_deg }}
+          IN_BEAM_DIV_DEG: "auto"
+          IN_CELLS_X: ${{ inputs.cells_x }}
+          IN_CELLS_Y: ${{ inputs.cells_y }}
+          IN_CELLS_Z: ${{ inputs.cells_z }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def is_auto(val: str) -> bool:
+              return (val or "").strip().lower() in ("", "auto")
+
+          defaults = {
+              "angle_deg": "3.29",
+              "azimuth_deg": "0.0",
+              "voltage_kv": "10.0",
+              "temp_k": "300.0",
+              "height_a": "5.0",
+              "tilt_y_deg": "0.0",
+              "beam_div_deg": "1.6",
+              "cells_x": "10",
+              "cells_y": "10",
+              "cells_z": "115",
+          }
+
+          req_run = (os.environ.get("IN_WF01_RUN_ID") or "").strip()
+          fetched = {}
+          src_run = "defaults (no prior WF01 wf01-locked-params artifact found)"
+
+          run_ids = []
+          if req_run:
+              run_ids = [req_run]
+          else:
+              cmd = [
+                  "gh", "run", "list",
+                  "--workflow", "01_angle_zoom_opt.yml",
+                  "--status", "success",
+                  "--limit", "20",
+                  "--json", "databaseId,event",
+              ]
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              if p.returncode == 0 and p.stdout.strip():
+                  try:
+                      runs = json.loads(p.stdout)
+                      # Prioritize workflow_dispatch runs (push runs only do build-and-check)
+                      runs.sort(key=lambda r: (0 if r.get("event") == "workflow_dispatch" else 1))
+                      run_ids = [str(r["databaseId"]) for r in runs if r.get("databaseId")]
+                  except Exception as e:
+                      print("Warning parsing gh run list:", e)
+
+          os.makedirs("wf01_params", exist_ok=True)
+          for rid in run_ids:
+              dl = subprocess.run(
+                  ["gh", "run", "download", rid, "-n", "wf01-locked-params", "-D", "wf01_params"],
+                  capture_output=True, text=True
+              )
+              jp = os.path.join("wf01_params", "locked_params.json")
+              if dl.returncode == 0 and os.path.exists(jp):
+                  fetched = json.load(open(jp))
+                  src_run = f"WF01 Run #{rid} (auto-fetched)"
+                  print(f"Auto-loaded locked_params.json from WF01 Run #{rid}:", fetched)
+                  break
+
+          resolved = {}
+          for key, dval in defaults.items():
+              in_val = (os.environ.get(f"IN_{key.upper()}") or "").strip()
+              if not is_auto(in_val):
+                  resolved[key] = in_val
+              elif key in fetched and str(fetched[key]).strip():
+                  resolved[key] = str(fetched[key]).strip()
+              else:
+                  resolved[key] = dval
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for k, v in resolved.items():
+                  out.write(f"{k}={v}\n")
+              out.write(f"source_info={src_run}\n")
+
+          n_atoms = int(resolved["cells_x"]) * int(resolved["cells_y"]) * int(resolved["cells_z"]) * 4
+          summary = (
+              f"### Auto-Linked Operating Parameters (`{src_run}`)\n"
+              f"- **Crystal:** `{resolved['cells_x']}x{resolved['cells_y']}x{resolved['cells_z']}` = **{n_atoms:,} atoms** (`{int(resolved['cells_z'])*0.359:.2f} nm` deep)\n"
+              f"- **Incident Angle:** `{resolved['angle_deg']} deg` | **Azimuth:** `{resolved['azimuth_deg']} deg` | **Tilt-Y:** `{resolved['tilt_y_deg']} deg`\n"
+              f"- **Bias Voltage:** `-{resolved['voltage_kv']} kV` | **Temp:** `{resolved['temp_k']} K` | **Gap:** `{resolved['height_a']} A` | **Beam Div:** `{resolved['beam_div_deg']} deg`\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(summary)
+          print(summary)
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: ./target/release/plasma_nitriding_316l check --threads "$(nproc)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf04-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 3
+
+  studio-46k-3d:
+    name: "Render 46,000-Atom True 1:1 Scale 3-Column Multi-Angle/Zoom Cutaway 3D Movie & WebGL2 Studio"
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - name: Install ffmpeg for HD MP4 rendering
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf04-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l single \
+            --out studio_46k \
+            --threads "$(nproc)" \
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}" \
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}" \
+            --angle-deg "${{ needs.build.outputs.angle_deg }}" \
+            --azimuth-deg "${{ needs.build.outputs.azimuth_deg }}" \
+            --tilt-y-deg "${{ needs.build.outputs.tilt_y_deg }}" \
+            --height-a "${{ needs.build.outputs.height_a }}" \
+            --temp-k "${{ needs.build.outputs.temp_k }}" \
+            --movie-duration-fs "${{ inputs.movie_duration_fs }}" \
+            --movie-frames "${{ inputs.movie_frames }}" \
+            --seed "${{ inputs.seed }}"
+          {
+            echo "## WF04: 46,000-Atom True 1:1 Scale 3D Video Studio"
+            echo '```text'
+            cat studio_46k/summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Direct 46,000-Atom 3D HD MP4, Stills & WebGL2 Viewer
+        uses: actions/upload-artifact@v4
+        with:
+          name: WF04-46k-TrueScale-3D-Video-MP4
+          path: |
+            studio_46k/movie.mp4
+            studio_46k/movie.gif
+            studio_46k/still_*.png
+            studio_46k/viewer.html
+            studio_46k/1_phenomena_timeseries.png
+            studio_46k/2_single_ion_dynamics.png
+            studio_46k/single_ion_timeseries.csv
+            studio_46k/summary.txt
+          retention-days: 30
+      - name: Upload Compact OVITO/VMD XYZ Trajectory
+        uses: actions/upload-artifact@v4
+        with:
+          name: WF04-46k-OVITO-XYZ
+          path: studio_46k/single_ion_trajectory.xyz
+          retention-days: 14
+
+  cinema-5min-1080p:
+    name: "Render 5-Minute (300s) Full-HD 1080p Multi-Angle Documentary (Auto-Populated from WF01 + WF02 + WF03)"
+    needs: [build]
+    if: ${{ inputs.render_documentary_5min == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - name: Install ffmpeg for Full-HD 1080p Documentary
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf04-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - name: Auto-download latest completed WF01 + WF02 + WF03 bundles for Chapters 4-7
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_WF01_RUN_ID: ${{ inputs.wf01_run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, zipfile
+
+          os.makedirs("cinema_in/02_validation", exist_ok=True)
+          os.makedirs("cinema_in/03_optimization", exist_ok=True)
+          os.makedirs("cinema_in/04_production", exist_ok=True)
+          os.makedirs("cinema_in/07_800_trials_comprehensive", exist_ok=True)
+
+          def fetch_latest_bundle(wf_file, artifact_name, dst_dir, explicit_rid=""):
+              rids = [explicit_rid] if explicit_rid else []
+              if not rids:
+                  p = subprocess.run(
+                      ["gh", "run", "list", "--workflow", wf_file, "--status", "success", "--limit", "15", "--json", "databaseId,event"],
+                      capture_output=True, text=True
+                  )
+                  if p.returncode == 0 and p.stdout.strip():
+                      try:
+                          runs = json.loads(p.stdout)
+                          runs.sort(key=lambda r: (0 if r.get("event") == "workflow_dispatch" else 1))
+                          rids = [str(r["databaseId"]) for r in runs if r.get("databaseId")]
+                      except Exception:
+                          pass
+              os.makedirs(dst_dir, exist_ok=True)
+              for rid in rids:
+                  dl = subprocess.run(
+                      ["gh", "run", "download", rid, "-n", artifact_name, "-D", dst_dir],
+                      capture_output=True, text=True
+                  )
+                  if dl.returncode == 0:
+                      return rid
+              return None
+
+          loaded_log = []
+
+          # 1. Fetch WF01 (Angle Zoom + Validation + 8D Optimization)
+          r1 = fetch_latest_bundle("01_angle_zoom_opt.yml", "WF01-46k-AngleZoom-8DOpt-Bundle", "dl_wf01", os.environ.get("IN_WF01_RUN_ID", "").strip())
+          if r1:
+              z1 = "dl_wf01/WF01_46k_AngleZoom_8DOpt_Bundle.zip"
+              if os.path.exists(z1):
+                  with zipfile.ZipFile(z1) as zf:
+                      zf.extractall("unp_wf01")
+                  for src_sub, dst_sub in [
+                      ("unp_wf01/02_validation", "cinema_in/02_validation"),
+                      ("unp_wf01/03_optimization", "cinema_in/03_optimization"),
+                      ("unp_wf01/01_angle_zoom", "cinema_in/04_production"),
+                  ]:
+                      if os.path.isdir(src_sub):
+                          for fn in os.listdir(src_sub):
+                              sp = os.path.join(src_sub, fn)
+                              if os.path.isfile(sp):
+                                  shutil.copy2(sp, os.path.join(dst_sub, fn))
+                  loaded_log.append(f"- **WF01 (Angle Zoom + 8D Opt + Validation):** Auto-loaded from Run `#{r1}`")
+          else:
+              loaded_log.append("- **WF01:** Not found yet (chapters 4-6 will render schematic fallback)")
+
+          # 2. Fetch WF02 (800 Independent 46k-Atom Trials)
+          r2 = fetch_latest_bundle("02_trials_800_thick.yml", "WF02-46k-800Trials-Bundle", "dl_wf02")
+          if r2:
+              z2 = "dl_wf02/WF02_46k_800Trials_Bundle.zip"
+              if os.path.exists(z2):
+                  with zipfile.ZipFile(z2) as zf:
+                      zf.extractall("unp_wf02")
+                  src2 = "unp_wf02/07_800_trials_46k"
+                  if os.path.isdir(src2):
+                      for fn in os.listdir(src2):
+                          sp = os.path.join(src2, fn)
+                          if os.path.isfile(sp):
+                              shutil.copy2(sp, os.path.join("cinema_in/07_800_trials_comprehensive", fn))
+                  loaded_log.append(f"- **WF02 (800 Trials @ 46k Atoms):** Auto-loaded from Run `#{r2}`")
+          else:
+              loaded_log.append("- **WF02:** Not found yet (Chapter 7 will fall back to WF03 10k ensemble if present)")
+
+          # 3. Fetch WF03 (10,000-Ion Parallel Ensemble + Depth Profile)
+          r3 = fetch_latest_bundle("03_ensemble_10k_thick.yml", "WF03-46k-10kEnsemble-Bundle", "dl_wf03")
+          if r3:
+              z3 = "dl_wf03/WF03_46k_10kEnsemble_Bundle.zip"
+              if os.path.exists(z3):
+                  with zipfile.ZipFile(z3) as zf:
+                      zf.extractall("unp_wf03")
+                  src3 = "unp_wf03/10k_ensemble_46k"
+                  if os.path.isdir(src3):
+                      for fn in os.listdir(src3):
+                          sp = os.path.join(src3, fn)
+                          if os.path.isfile(sp):
+                              shutil.copy2(sp, os.path.join("cinema_in/04_production", fn))
+                  loaded_log.append(f"- **WF03 (10,000-Ion Ensemble @ 46k Atoms):** Auto-loaded from Run `#{r3}`")
+          else:
+              loaded_log.append("- **WF03:** Not found yet")
+
+          md = "### WF04 Cinema Documentary Auto-Linked Datasets\n" + "\n".join(loaded_log) + "\n"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(md)
+          print(md)
+          PY
+      - run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l cinema \
+            --in-dir cinema_in \
+            --out cinema_5min \
+            --threads "$(nproc)" \
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}" \
+            --angle-deg "${{ needs.build.outputs.angle_deg }}" \
+            --temp-k "${{ needs.build.outputs.temp_k }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WF04-TrueScale-5Min-1080p-MultiAngle-Documentary-MP4
+          path: |
+            cinema_5min/plasma_nitriding_full_process_5min.mp4
+            cinema_5min/cinema_ch*.png
+          retention-days: 30

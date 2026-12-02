@@ -1,0 +1,322 @@
+name: "02 | 800 Independent Single-Ion Trials [Auto-Linked to WF01 | 10x10x115 = 46,000 Atoms]"
+
+on:
+  workflow_dispatch:
+    inputs:
+      angle_deg:
+        description: "Polar angle in deg, or 'auto' to auto-fetch locked 0.01-deg winner from WF01"
+        required: true
+        default: "auto"
+        type: string
+      voltage_kv:
+        description: "Bias voltage in kV, or 'auto' to auto-fetch from WF01"
+        required: true
+        default: "auto"
+        type: string
+      cells_x:
+        description: "FCC X cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_y:
+        description: "FCC Y cells, or 'auto' to auto-fetch from WF01 (default 10)"
+        required: true
+        default: "auto"
+        type: string
+      cells_z:
+        description: "FCC Z cells, or 'auto' to auto-fetch from WF01 (default 115 -> 46,000 atoms)"
+        required: true
+        default: "auto"
+        type: string
+      azimuth_deg:
+        description: "Azimuthal angle (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      temp_k:
+        description: "Target crystal temp (K), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      height_a:
+        description: "Initial injection gap (A), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      tilt_y_deg:
+        description: "Secondary Y-axis tilt (deg), or 'auto'"
+        required: true
+        default: "auto"
+        type: string
+      trial_duration_fs:
+        description: "MD trajectory duration per independent trial (fs)"
+        required: true
+        default: "300.0"
+        type: string
+      wf01_run_id:
+        description: "Optional specific WF01 Run ID (leave blank to auto-pick latest successful WF01)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  build:
+    name: "Build, 19 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      angle_deg: ${{ steps.resolve.outputs.angle_deg }}
+      azimuth_deg: ${{ steps.resolve.outputs.azimuth_deg }}
+      voltage_kv: ${{ steps.resolve.outputs.voltage_kv }}
+      temp_k: ${{ steps.resolve.outputs.temp_k }}
+      height_a: ${{ steps.resolve.outputs.height_a }}
+      tilt_y_deg: ${{ steps.resolve.outputs.tilt_y_deg }}
+      cells_x: ${{ steps.resolve.outputs.cells_x }}
+      cells_y: ${{ steps.resolve.outputs.cells_y }}
+      cells_z: ${{ steps.resolve.outputs.cells_z }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Auto-resolve parameters from latest successful WF01 (or manual override)
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_WF01_RUN_ID: ${{ inputs.wf01_run_id }}
+          IN_ANGLE_DEG: ${{ inputs.angle_deg }}
+          IN_AZIMUTH_DEG: ${{ inputs.azimuth_deg }}
+          IN_VOLTAGE_KV: ${{ inputs.voltage_kv }}
+          IN_TEMP_K: ${{ inputs.temp_k }}
+          IN_HEIGHT_A: ${{ inputs.height_a }}
+          IN_TILT_Y_DEG: ${{ inputs.tilt_y_deg }}
+          IN_BEAM_DIV_DEG: "auto"
+          IN_CELLS_X: ${{ inputs.cells_x }}
+          IN_CELLS_Y: ${{ inputs.cells_y }}
+          IN_CELLS_Z: ${{ inputs.cells_z }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          def is_auto(val: str) -> bool:
+              return (val or "").strip().lower() in ("", "auto")
+
+          defaults = {
+              "angle_deg": "3.29",
+              "azimuth_deg": "0.0",
+              "voltage_kv": "10.0",
+              "temp_k": "300.0",
+              "height_a": "5.0",
+              "tilt_y_deg": "0.0",
+              "beam_div_deg": "1.6",
+              "cells_x": "10",
+              "cells_y": "10",
+              "cells_z": "115",
+          }
+
+          req_run = (os.environ.get("IN_WF01_RUN_ID") or "").strip()
+          fetched = {}
+          src_run = "defaults (no prior WF01 wf01-locked-params artifact found)"
+
+          run_ids = []
+          if req_run:
+              run_ids = [req_run]
+          else:
+              cmd = [
+                  "gh", "run", "list",
+                  "--workflow", "01_angle_zoom_opt.yml",
+                  "--status", "success",
+                  "--limit", "20",
+                  "--json", "databaseId,event",
+              ]
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              if p.returncode == 0 and p.stdout.strip():
+                  try:
+                      runs = json.loads(p.stdout)
+                      # Prioritize workflow_dispatch runs (push runs only do build-and-check)
+                      runs.sort(key=lambda r: (0 if r.get("event") == "workflow_dispatch" else 1))
+                      run_ids = [str(r["databaseId"]) for r in runs if r.get("databaseId")]
+                  except Exception as e:
+                      print("Warning parsing gh run list:", e)
+
+          os.makedirs("wf01_params", exist_ok=True)
+          for rid in run_ids:
+              dl = subprocess.run(
+                  ["gh", "run", "download", rid, "-n", "wf01-locked-params", "-D", "wf01_params"],
+                  capture_output=True, text=True
+              )
+              jp = os.path.join("wf01_params", "locked_params.json")
+              if dl.returncode == 0 and os.path.exists(jp):
+                  fetched = json.load(open(jp))
+                  src_run = f"WF01 Run #{rid} (auto-fetched)"
+                  print(f"Auto-loaded locked_params.json from WF01 Run #{rid}:", fetched)
+                  break
+
+          resolved = {}
+          for key, dval in defaults.items():
+              in_val = (os.environ.get(f"IN_{key.upper()}") or "").strip()
+              if not is_auto(in_val):
+                  resolved[key] = in_val
+              elif key in fetched and str(fetched[key]).strip():
+                  resolved[key] = str(fetched[key]).strip()
+              else:
+                  resolved[key] = dval
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for k, v in resolved.items():
+                  out.write(f"{k}={v}\n")
+              out.write(f"source_info={src_run}\n")
+
+          n_atoms = int(resolved["cells_x"]) * int(resolved["cells_y"]) * int(resolved["cells_z"]) * 4
+          summary = (
+              f"### Auto-Linked Operating Parameters (`{src_run}`)\n"
+              f"- **Crystal:** `{resolved['cells_x']}x{resolved['cells_y']}x{resolved['cells_z']}` = **{n_atoms:,} atoms** (`{int(resolved['cells_z'])*0.359:.2f} nm` deep)\n"
+              f"- **Incident Angle:** `{resolved['angle_deg']} deg` | **Azimuth:** `{resolved['azimuth_deg']} deg` | **Tilt-Y:** `{resolved['tilt_y_deg']} deg`\n"
+              f"- **Bias Voltage:** `-{resolved['voltage_kv']} kV` | **Temp:** `{resolved['temp_k']} K` | **Gap:** `{resolved['height_a']} A` | **Beam Div:** `{resolved['beam_div_deg']} deg`\n"
+          )
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(summary)
+          print(summary)
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - run: ./target/release/plasma_nitriding_316l check --threads "$(nproc)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf02-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 3
+
+  trials-800-matrix:
+    name: "Trials [Batch ${{ matrix.batch }}/40]: #${{ matrix.trial_start }}-#${{ matrix.trial_end }} (20 Trials | 46k Atoms)"
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { batch: "01", trial_start: 1, trial_end: 20 }
+          - { batch: "02", trial_start: 21, trial_end: 40 }
+          - { batch: "03", trial_start: 41, trial_end: 60 }
+          - { batch: "04", trial_start: 61, trial_end: 80 }
+          - { batch: "05", trial_start: 81, trial_end: 100 }
+          - { batch: "06", trial_start: 101, trial_end: 120 }
+          - { batch: "07", trial_start: 121, trial_end: 140 }
+          - { batch: "08", trial_start: 141, trial_end: 160 }
+          - { batch: "09", trial_start: 161, trial_end: 180 }
+          - { batch: "10", trial_start: 181, trial_end: 200 }
+          - { batch: "11", trial_start: 201, trial_end: 220 }
+          - { batch: "12", trial_start: 221, trial_end: 240 }
+          - { batch: "13", trial_start: 241, trial_end: 260 }
+          - { batch: "14", trial_start: 261, trial_end: 280 }
+          - { batch: "15", trial_start: 281, trial_end: 300 }
+          - { batch: "16", trial_start: 301, trial_end: 320 }
+          - { batch: "17", trial_start: 321, trial_end: 340 }
+          - { batch: "18", trial_start: 341, trial_end: 360 }
+          - { batch: "19", trial_start: 361, trial_end: 380 }
+          - { batch: "20", trial_start: 381, trial_end: 400 }
+          - { batch: "21", trial_start: 401, trial_end: 420 }
+          - { batch: "22", trial_start: 421, trial_end: 440 }
+          - { batch: "23", trial_start: 441, trial_end: 460 }
+          - { batch: "24", trial_start: 461, trial_end: 480 }
+          - { batch: "25", trial_start: 481, trial_end: 500 }
+          - { batch: "26", trial_start: 501, trial_end: 520 }
+          - { batch: "27", trial_start: 521, trial_end: 540 }
+          - { batch: "28", trial_start: 541, trial_end: 560 }
+          - { batch: "29", trial_start: 561, trial_end: 580 }
+          - { batch: "30", trial_start: 581, trial_end: 600 }
+          - { batch: "31", trial_start: 601, trial_end: 620 }
+          - { batch: "32", trial_start: 621, trial_end: 640 }
+          - { batch: "33", trial_start: 641, trial_end: 660 }
+          - { batch: "34", trial_start: 661, trial_end: 680 }
+          - { batch: "35", trial_start: 681, trial_end: 700 }
+          - { batch: "36", trial_start: 701, trial_end: 720 }
+          - { batch: "37", trial_start: 721, trial_end: 740 }
+          - { batch: "38", trial_start: 741, trial_end: 760 }
+          - { batch: "39", trial_start: 761, trial_end: 780 }
+          - { batch: "40", trial_start: 781, trial_end: 800 }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf02-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l trials \
+            --out "batch_${{ matrix.batch }}" \
+            --threads "$(nproc)" \
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}" \
+            --trial-start "${{ matrix.trial_start }}" \
+            --trial-count 20 \
+            --voltage-kv "${{ needs.build.outputs.voltage_kv }}" \
+            --angle-deg "${{ needs.build.outputs.angle_deg }}" \
+            --azimuth-deg "${{ needs.build.outputs.azimuth_deg }}" \
+            --tilt-y-deg "${{ needs.build.outputs.tilt_y_deg }}" \
+            --height-a "${{ needs.build.outputs.height_a }}" \
+            --temp-k "${{ needs.build.outputs.temp_k }}" \
+            --duration-fs "${{ inputs.trial_duration_fs }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf02-batch-${{ matrix.batch }}
+          path: batch_${{ matrix.batch }}/
+          retention-days: 14
+
+  aggregate-800:
+    name: "Aggregate 800 Independent 46k-Atom Trials + 95% Wilson CI + Figs 9-10"
+    needs: [build, trials-800-matrix]
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf02-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf02-batch-*
+          path: all_batches
+          merge-multiple: false
+      - run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l aggregate-trials \
+            --in-dir all_batches \
+            --out bundle/07_800_trials_46k \
+            --threads "$(nproc)" \
+            --cells-x "${{ needs.build.outputs.cells_x }}" --cells-y "${{ needs.build.outputs.cells_y }}" --cells-z "${{ needs.build.outputs.cells_z }}"
+          python3 - <<'PY'
+          import csv, os
+          with open("bundle/07_800_trials_46k/all_trials.csv") as f:
+              rows = list(csv.DictReader(f))
+          ids = sorted(int(r["trial_id"]) for r in rows)
+          assert ids == list(range(1, 801)), f"Expected 1..800, got {len(ids)} unique IDs!"
+          with open("bundle/07_800_trials_46k/final_trials_probabilities.csv") as f:
+              prows = list(csv.DictReader(f))
+          assert sum(int(r["count"]) for r in prows) == 800
+          assert abs(sum(float(r["probability_pct"]) for r in prows) - 100.0) < 0.05
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(open("bundle/07_800_trials_46k/FINAL_800_TRIALS_REPORT.md").read())
+          print("STRICT 800/800 46k-ATOM AUDIT PASSED!")
+          PY
+      - run: |
+          cp -r all_batches bundle/raw_40x20_batches
+          cd bundle && zip -r ../WF02_46k_800Trials_Bundle.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WF02-46k-800Trials-Bundle
+          path: |
+            bundle/07_800_trials_46k/FINAL_800_TRIALS_REPORT.md
+            WF02_46k_800Trials_Bundle.zip
+          retention-days: 30
