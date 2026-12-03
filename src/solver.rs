@@ -31,17 +31,17 @@ use std::time::Instant;
 const MAX_DISP_PER_STEP_A: f64 = 0.012;
 const MAX_ACCEL_DISP_A: f64 = 0.002;
 const DT_MIN_FS: f64 = 0.0002;
-const DT_MAX_FS: f64 = 0.40;
+const DT_MAX_FS: f64 = 0.30;
 const CSVR_TAU_FS: f64 = 35.0;
 
-// Exact tight r-RESPA fast-core promotion thresholds & spatial halo:
-// - v_thresh = 0.025 A/fs (~1.8 eV for Fe; 6.5x above 300 K thermal velocity ~0.0038 A/fs)
-// - a_thresh = 0.020 A/fs^2 (100x above thermal acceleration 0.0002 A/fs^2)
-// - r_halo   = 3.40 A (10x fewer active_mm_pairs; exact ±1 cell halo; verified |dr_ion| <= 0.0007 A)
+// Exact B-Stationary Symplectic r-RESPA thresholds & spatial halos (100% immune to B-C overlap!):
+// - Ion halo    = 5.40 A (> R_CUT = 5.20 A -> NO ion can ever kick a boundary atom B!)
+// - Recoil halo = 3.80 A (exact ±1 cell lookup since cell edge >= 6.30 A!)
+// - Boundary shell B stays stationary during Step E and gets its FULL balanced force F_full in outer kicks!
 const RESPA_V_THRESH_SQ: f64 = 0.025 * 0.025;
 const RESPA_A_THRESH_SQ: f64 = 0.020 * 0.020;
-const RESPA_HALO_R: f64 = 3.40;
-const RESPA_HALO_R_SQ: f64 = RESPA_HALO_R * RESPA_HALO_R;
+const RESPA_ION_HALO_R_SQ: f64 = 5.40 * 5.40;
+const RESPA_REC_HALO_R_SQ: f64 = 3.80 * 3.80;
 // Exact 3-unit-cell (10.77 A > 2 * R_CUT = 10.40 A) frozen support buffer below active horizon
 // guarantees literal 0.000e0 eV/A Many-Body EAM force equality with the full 46,000-atom crystal!
 const HORIZON_BUF_CELLS: usize = 3;
@@ -198,7 +198,7 @@ pub struct CellList {
     b_metals: Vec<usize>,
     db_metals: Vec<usize>,
     db_all: Vec<usize>,
-    core_pts: Vec<Vec3>,
+    core_pts: Vec<(Vec3, f64)>,
     active_mm_pairs: Vec<(u32, u32)>,
     rho_bg: Vec<f64>,
     or_bg: Vec<f64>,
@@ -634,14 +634,14 @@ impl CellList {
         best
     }
 
-    /// Marks every active metal atom within `RESPA_HALO_R` (6.80 A) of `cp` into `d_metals` using
+    /// Marks every active metal atom within `r_halo` (6.80 A) of `cp` into `d_metals` using
     /// the metal CellList (O(1) cell lookup instead of scanning 46,000 atoms!).
-    fn mark_metal_halo(&mut self, sim: &SimulationBox, cp: Vec3, epoch: u32) {
+    fn mark_metal_halo(&mut self, sim: &SimulationBox, cp: Vec3, r_halo_sq: f64, epoch: u32) {
         let (cx, cy, cz) = self.cell_coords(cp);
         let nx_i = self.nx as isize;
         let ny_i = self.ny as isize;
         let nz_i = self.nz as isize;
-        // Cell edge >= 6.30 A > RESPA_HALO_R (3.40 A), so span = ±1 cell is 100% mathematically exact!
+        // Cell edge >= R_LIST = 6.30 A > max(5.40, 3.80) A, so span = ±1 cell is 100% mathematically exact!
         let sx = 1_isize;
         let sy = 1_isize;
         let sz = 1_isize;
@@ -680,7 +680,7 @@ impl CellList {
                                 let dz = a.pos.z - cp.z;
                                 if dx > half_lx { dx -= lx; } else if dx < -half_lx { dx += lx; }
                                 if dy > half_ly { dy -= ly; } else if dy < -half_ly { dy += ly; }
-                                if dx * dx + dy * dy + dz * dz < RESPA_HALO_R_SQ {
+                                if dx * dx + dy * dy + dz * dz < r_halo_sq {
                                     self.in_d_tag[j] = epoch;
                                     self.d_metals.push(j);
                                 }
@@ -1092,8 +1092,11 @@ fn eval_fast_forces_respa(
     let sub_n = sim.substrate_count;
     let n_atoms = sim.atoms.len();
 
-    for &k in &cells.db_all {
+    for &k in &cells.db_metals {
         cells.f_fast[k] = Vec3::zero();
+    }
+    for i in sub_n..n_atoms {
+        cells.f_fast[i] = Vec3::zero();
     }
     for &k in &cells.db_metals {
         cells.rho_fast[k] = cells.rho_bg[k];
@@ -1456,13 +1459,13 @@ pub fn advance_respa_macro_step(
     cells.b_metals.clear();
     cells.core_pts.clear();
 
-    // Step A: Identify fast core F0 (active ions + any metal with v > 0.022 A/fs or a > 0.016 A/fs^2)
+    // Step A: Identify fast core F0 (active ions with 5.40 A halo + energetic recoils with 3.80 A halo)
     let lx = sim.lx;
     let ly = sim.ly;
     for i in sub_n..n_atoms {
         let a = &sim.atoms[i];
         if a.active && !a.fixed {
-            cells.core_pts.push(a.pos);
+            cells.core_pts.push((a.pos, RESPA_ION_HALO_R_SQ));
             if a.vel.norm_sq() > 0.25 * 0.25 {
                 let mut pm = a.pos + a.vel * (0.5 * dt_slow);
                 pm.x = wrap_periodic(pm.x, lx);
@@ -1470,8 +1473,8 @@ pub fn advance_respa_macro_step(
                 let mut pe = a.pos + a.vel * dt_slow;
                 pe.x = wrap_periodic(pe.x, lx);
                 pe.y = wrap_periodic(pe.y, ly);
-                cells.core_pts.push(pm);
-                cells.core_pts.push(pe);
+                cells.core_pts.push((pm, RESPA_ION_HALO_R_SQ));
+                cells.core_pts.push((pe, RESPA_ION_HALO_R_SQ));
             }
         }
     }
@@ -1486,7 +1489,7 @@ pub fn advance_respa_macro_step(
         if v2 > RESPA_V_THRESH_SQ || a2 > RESPA_A_THRESH_SQ {
             cells.in_d_tag[i] = epoch;
             cells.d_metals.push(i);
-            cells.core_pts.push(a.pos);
+            cells.core_pts.push((a.pos, RESPA_REC_HALO_R_SQ));
             if v2 > 0.25 * 0.25 {
                 let mut pm = a.pos + a.vel * (0.5 * dt_slow);
                 pm.x = wrap_periodic(pm.x, lx);
@@ -1494,20 +1497,20 @@ pub fn advance_respa_macro_step(
                 let mut pe = a.pos + a.vel * dt_slow;
                 pe.x = wrap_periodic(pe.x, lx);
                 pe.y = wrap_periodic(pe.y, ly);
-                cells.core_pts.push(pm);
-                cells.core_pts.push(pe);
+                cells.core_pts.push((pm, RESPA_REC_HALO_R_SQ));
+                cells.core_pts.push((pe, RESPA_REC_HALO_R_SQ));
             }
         }
     }
 
-    // Expand Dynamic Zone D to 6.80 A halo around every core seed using O(1) CellList lookup
+    // Expand Dynamic Zone D around every core seed using exact O(1) ±1 cell lookup
     let n_core = cells.core_pts.len();
     for c_idx in 0..n_core {
-        let cp = cells.core_pts[c_idx];
-        cells.mark_metal_halo(sim, cp, epoch);
+        let (cp, r_sq) = cells.core_pts[c_idx];
+        cells.mark_metal_halo(sim, cp, r_sq, epoch);
     }
 
-    // Step B: Build active_mm_pairs & Boundary Shell B in O(|D|) via CSR adjacency graph
+    // Step B: Build active_mm_pairs (D-D and D-B) & Boundary Shell B in O(|D|) via CSR adjacency graph
     cells.active_mm_pairs.clear();
     let n_d = cells.d_metals.len();
     for d_idx in 0..n_d {
@@ -1531,15 +1534,15 @@ pub fn advance_respa_macro_step(
         }
     }
 
+    // B-STATIONARY SYMPLECTIC SPLIT:
+    // - `db_metals` = D U B (for exact Many-Body EAM rho/d_emb evaluation across D-B pairs)
+    // - `db_all`    = ONLY D + active ions! Boundary shell B stays stationary during Step E and
+    //   advances with its 100% balanced full crystal force `a.force` in Steps D/F/G -> ZERO B-C overlap!
     cells.db_metals.clear();
     cells.db_metals.extend_from_slice(&cells.d_metals);
     cells.db_metals.extend_from_slice(&cells.b_metals);
     cells.db_all.clear();
-    for &k in &cells.db_metals {
-        if k >= s0 {
-            cells.db_all.push(k);
-        }
-    }
+    cells.db_all.extend_from_slice(&cells.d_metals);
     for i in sub_n..n_atoms {
         if sim.atoms[i].active && !sim.atoms[i].fixed {
             cells.db_all.push(i);
@@ -1582,24 +1585,20 @@ pub fn advance_respa_macro_step(
         cells.or_bg[k] = (cells.or_overlap[k] - cells.or_fast[k]).max(0.0);
     }
 
-    // Step D: Evaluate f_fast(t) & apply opening outer half-kick F_slow(t) * 0.5 * dt_slow
-    eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
+    // Step D: Opening outer half-kick on ALL slow atoms (`~D`, INCLUDING boundary shell B!) with FULL balanced force!
     let half_slow = 0.5 * dt_slow;
     for i in s0..sub_n {
-        let a = &mut sim.atoms[i];
-        if !a.active || a.fixed {
-            continue;
+        if cells.in_d_tag[i] != epoch {
+            let a = &mut sim.atoms[i];
+            if a.active && !a.fixed {
+                let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
+                a.vel += a.force * (inv_m * half_slow);
+            }
         }
-        let f_slow = if cells.in_d_tag[i] == epoch || cells.in_b_tag[i] == epoch {
-            a.force - cells.f_fast[i]
-        } else {
-            a.force
-        };
-        let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
-        a.vel += f_slow * (inv_m * half_slow);
     }
+    eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
 
-    // Step E: Inner fast Velocity-Verlet sub-cycling over dt_slow STRICTLY on `db_all`!
+    // Step E: Inner fast Velocity-Verlet sub-cycling over dt_slow STRICTLY on `D U ions` (B is stationary wall!)
     let mut t_loc = 0.0_f64;
     let z_surf = sim.z_surface;
     while t_loc < dt_slow - 1.0e-12 {
@@ -1656,8 +1655,8 @@ pub fn advance_respa_macro_step(
             atom.vel += cells.f_fast[k] * (inv_m * hdt);
         }
 
-        if !trackers.is_empty() && !cells.db_metals.is_empty() {
-            sput_acc.add_assign(detect_sputtering_indices(sim, trackers, &cells.db_metals));
+        if !trackers.is_empty() && !cells.d_metals.is_empty() {
+            sput_acc.add_assign(detect_sputtering_indices(sim, trackers, &cells.d_metals));
         }
 
         if hit {
@@ -1667,9 +1666,9 @@ pub fn advance_respa_macro_step(
         }
     }
 
-    // Step F: Drift slow bulk atoms (NOT in db_metals) ONCE by exact dt_slow
+    // Step F: Drift ALL slow atoms (`~D`, including B) ONCE by exact dt_slow
     for i in s0..sub_n {
-        if cells.in_d_tag[i] != epoch && cells.in_b_tag[i] != epoch {
+        if cells.in_d_tag[i] != epoch {
             let a = &mut sim.atoms[i];
             if a.active && !a.fixed {
                 a.pos += a.vel * dt_slow;
@@ -1679,21 +1678,16 @@ pub fn advance_respa_macro_step(
         }
     }
 
-    // Step G: ONE active-slice force eval at t + dt_slow (FSAL) + time-reversible closing outer half-kick!
+    // Step G: ONE active-slice force eval at t + dt_slow (FSAL) + closing outer half-kick on `~D` (NO extra eval_fast needed!)
     let pe = compute_forces_and_pe_dispatch(sim, cells, pairs, policy.enable_stopping, policy.use_par);
-    eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
     for i in s0..sub_n {
-        let a = &mut sim.atoms[i];
-        if !a.active || a.fixed {
-            continue;
+        if cells.in_d_tag[i] != epoch {
+            let a = &mut sim.atoms[i];
+            if a.active && !a.fixed {
+                let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
+                a.vel += a.force * (inv_m * half_slow);
+            }
         }
-        let f_slow_end = if cells.in_d_tag[i] == epoch || cells.in_b_tag[i] == epoch {
-            a.force - cells.f_fast[i]
-        } else {
-            a.force
-        };
-        let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
-        a.vel += f_slow_end * (inv_m * half_slow);
     }
 
     let last_temp = if policy.apply_thermo {
@@ -2431,7 +2425,7 @@ pub fn run_ensemble(
     let n_total_bunches = bunch_sizes.len();
     let done_bunches = AtomicUsize::new(0);
     let t_ens0 = Instant::now();
-    let step_log = (n_total_bunches / 4).max(1);
+    let step_log = if n_total_bunches <= 24 { 2 } else { (n_total_bunches / 8).max(1) };
     let max_atoms = snap.sim.atoms.len() + bunch_size + 8;
 
     let results: Vec<BunchResult> = bunch_sizes
