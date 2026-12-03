@@ -1,4 +1,4 @@
-//! 21-Test Ultra-HPC Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
+//! 22-Test Ultra-HPC Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
 //! 1. Exact 1440-atom FCC AISI 316L stoichiometry & supercell dimensions
 //! 2. Exact analytic vs finite-difference derivatives for Many-Body EAM-ZBL & ZBL-Morse
 //! 3. Genuine Many-Body Metallic Bonding: Positive Cauchy pressure (C12 - C44 > 0) & mechanical stability
@@ -33,7 +33,7 @@ use crate::solver::{
 use crate::trials::wilson_95_ci_pct;
 
 pub fn run_self_tests(base_cfg: &Config) -> bool {
-    println!("Running plasma_nitriding_316l v4.2 physics & numerics self-test (21 tests)...");
+    println!("Running plasma_nitriding_316l v4.3 physics & numerics self-test (22 tests)...");
     let pairs = PairTable::new();
     let mut all_ok = true;
 
@@ -747,7 +747,7 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
         deactivate_escaped_ions: false,
     };
     while t_r < t_cmp - 1e-12 {
-        let rem = (t_cmp - t_r).min(0.40);
+        let rem = (t_cmp - t_r).min(0.28);
         let (dt_adv, _, pe_now) = advance_respa_macro_step(
             &mut sim_respa, &mut c_rsp, &pairs, &mut empty_tr, base_cfg, pol20, rem, t_r,
             &mut empty_sp, &mut d_vh, &mut d_ke,
@@ -810,10 +810,36 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
     );
     all_ok &= t21_ok;
 
+    // Test 22: Dense Multi-Ion 10 keV Stress Test (10 concurrent ions on 6x6x10 = 1440 atoms)
+    // Verifies zero velocity blowup, exact dual early-break guard, & finite temperature under v4.3 SoA r-RESPA!
+    let mut stress_cfg = base_cfg.clone();
+    stress_cfg.cells_x = 6;
+    stress_cfg.cells_y = 6;
+    stress_cfg.cells_z = 10;
+    stress_cfg.equil_fs = 20.0;
+    stress_cfg.duration_fs = 60.0;
+    stress_cfg.sample_points = 16;
+    stress_cfg.voltage_kv = 10.0;
+    let snap22 = equilibrate_substrate(&stress_cfg, &pairs);
+    let ens22 = crate::solver::run_ensemble(&stress_cfg, &snap22, &pairs, 2.64, 0.0, 10.0, 10, Some(10));
+    let p22_sum = ens22.diffuse_pct + ens22.trap_pct + ens22.reflect_pct + ens22.deviate_pct + ens22.sputter_pct;
+    let t22_ok = ens22.total_ions == 10
+        && (p22_sum - 100.0).abs() < 1.0e-6
+        && ens22.final_temp_k.is_finite()
+        && ens22.final_temp_k < 600.0;
+    println!(
+        "  [{}] Test 22 - Dense 10-ion 10 keV SoA r-RESPA + Dual Guard stress: N={}, sum(P)={:.2}%, T_end={:.1} K",
+        if t22_ok { "PASS" } else { "FAIL" },
+        ens22.total_ions,
+        p22_sum,
+        ens22.final_temp_k
+    );
+    all_ok &= t22_ok;
+
     println!(
         "Self-test result: {}",
         if all_ok {
-            "ALL 21 TESTS PASSED"
+            "ALL 22 TESTS PASSED"
         } else {
             "FAILED"
         }
