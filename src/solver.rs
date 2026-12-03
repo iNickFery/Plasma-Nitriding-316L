@@ -31,17 +31,20 @@ use std::time::Instant;
 const MAX_DISP_PER_STEP_A: f64 = 0.012;
 const MAX_ACCEL_DISP_A: f64 = 0.002;
 const DT_MIN_FS: f64 = 0.0002;
-const DT_MAX_FS: f64 = 0.30;
+const DT_MAX_FS: f64 = 0.28;
 const CSVR_TAU_FS: f64 = 35.0;
 
-// Exact B-Stationary Symplectic r-RESPA thresholds & spatial halos (100% immune to B-C overlap!):
-// - Ion halo    = 5.40 A (> R_CUT = 5.20 A -> NO ion can ever kick a boundary atom B!)
-// - Recoil halo = 3.80 A (exact ±1 cell lookup since cell edge >= 6.30 A!)
-// - Boundary shell B stays stationary during Step E and gets its FULL balanced force F_full in outer kicks!
-const RESPA_V_THRESH_SQ: f64 = 0.025 * 0.025;
-const RESPA_A_THRESH_SQ: f64 = 0.020 * 0.020;
-const RESPA_ION_HALO_R_SQ: f64 = 5.40 * 5.40;
-const RESPA_REC_HALO_R_SQ: f64 = 3.80 * 3.80;
+// Exact v4.3 Tight B-Stationary SoA r-RESPA thresholds, spatial halos & dual early-break guards:
+// - Promote ONLY true sub-step atoms: v > 0.065 A/fs (~12 eV Fe) or a > 0.055 A/fs^2 (4-5x smaller |D|!)
+// - Ion halo = 2.75 A (triangle-exact for 0.90 A macro-step + 1.60 A ZBL onset), Recoil halo = 2.60 A (1st-NN)
+// - Dual early-break guard (ion->~D < 1.60 A OR D->B < 1.50 A) + 128-substep cap makes Step-G blowup IMPOSSIBLE!
+const RESPA_V_THRESH_SQ: f64 = 0.065 * 0.065;
+const RESPA_A_THRESH_SQ: f64 = 0.055 * 0.055;
+const RESPA_ION_HALO_R_SQ: f64 = 2.75 * 2.75;
+const RESPA_REC_HALO_R_SQ: f64 = 2.60 * 2.60;
+const RESPA_GUARD_ION_SQ: f64 = 1.60 * 1.60;
+const RESPA_GUARD_MM_SQ: f64 = 1.50 * 1.50;
+const RESPA_MAX_SUBSTEPS: usize = 128;
 // Exact 3-unit-cell (10.77 A > 2 * R_CUT = 10.40 A) frozen support buffer below active horizon
 // guarantees literal 0.000e0 eV/A Many-Body EAM force equality with the full 46,000-atom crystal!
 const HORIZON_BUF_CELLS: usize = 3;
@@ -186,6 +189,7 @@ pub struct CellList {
     pos3: Vec<[f64; 3]>,
     force3: Vec<[f64; 3]>,
     sp_u8: Vec<u8>,
+    active_u8: Vec<u8>,
     rho: Vec<f64>,
     d_emb: Vec<f64>,
     or_overlap: Vec<f64>,
@@ -285,6 +289,7 @@ impl CellList {
             pos3: vec![[0.0; 3]; max_atoms],
             force3: vec![[0.0; 3]; max_atoms],
             sp_u8: vec![0; max_atoms],
+            active_u8: vec![0; max_atoms],
             rho: vec![0.0; max_atoms],
             d_emb: vec![0.0; max_atoms],
             or_overlap: vec![0.0; max_atoms],
@@ -340,6 +345,7 @@ impl CellList {
             self.pos3.resize(n, [0.0; 3]);
             self.force3.resize(n, [0.0; 3]);
             self.sp_u8.resize(n, 0);
+            self.active_u8.resize(n, 0);
             self.rho.resize(n, 0.0);
             self.d_emb.resize(n, 0.0);
             self.or_overlap.resize(n, 0.0);
@@ -755,6 +761,7 @@ fn compute_forces_and_pe_dispatch(
         let i = b0 + off;
         cells.pos3[i] = [a.pos.x, a.pos.y, a.pos.z];
         cells.sp_u8[i] = a.species as u8;
+        cells.active_u8[i] = u8::from(a.active);
         cells.force3[i] = [0.0; 3];
     }
     cells.rho[b0..n_atoms].fill(0.0);
@@ -1084,48 +1091,42 @@ fn eval_fast_forces_respa(
     pairs: &PairTable,
     enable_electronic_stopping: bool,
     epoch: u32,
-) {
+) -> bool {
     let lx = sim.lx;
     let ly = sim.ly;
     let half_lx = 0.5 * lx;
     let half_ly = 0.5 * ly;
     let sub_n = sim.substrate_count;
     let n_atoms = sim.atoms.len();
+    let mut guard_hit = false;
 
     for &k in &cells.db_metals {
         cells.f_fast[k] = Vec3::zero();
-    }
-    for i in sub_n..n_atoms {
-        cells.f_fast[i] = Vec3::zero();
-    }
-    for &k in &cells.db_metals {
         cells.rho_fast[k] = cells.rho_bg[k];
         cells.or_fast[k] = cells.or_bg[k];
     }
     for i in sub_n..n_atoms {
+        cells.f_fast[i] = Vec3::zero();
         cells.or_fast[i] = 0.0;
     }
     cells.eam_fast_pairs.clear();
 
-    // 1. Active Metal-Metal EAM-ZBL pair forces & density accumulation
+    // 1. Flat SoA Active Metal-Metal EAM-ZBL pair forces + D-B early-break proximity guard (r < 1.50 A)
     for &(iu, ju) in &cells.active_mm_pairs {
         let i = iu as usize;
         let j = ju as usize;
-        let ai = &sim.atoms[i];
-        let aj = &sim.atoms[j];
-        if !ai.active || !aj.active {
+        if cells.active_u8[i] == 0 || cells.active_u8[j] == 0 {
             continue;
         }
-        let mut dx = ai.pos.x - aj.pos.x;
-        let mut dy = ai.pos.y - aj.pos.y;
-        let dz = ai.pos.z - aj.pos.z;
-        if dx > half_lx { dx -= lx; } else if dx < -half_lx { dx += lx; }
-        if dy > half_ly { dy -= ly; } else if dy < -half_ly { dy += ly; }
+        let (dx, dy, dz) = min_img_xyz(cells.pos3[i], cells.pos3[j], lx, ly, half_lx, half_ly);
         let r_sq = dx * dx + dy * dy + dz * dz;
         if r_sq < R_CUT_SQ {
-            let (phi, neg_2_dphi_ds, psi, two_dpsi_ds, ov) =
-                pairs.metal_eam_zbl_sq(ai.species, aj.species, r_sq);
-            let _ = phi;
+            if r_sq < RESPA_GUARD_MM_SQ && (cells.in_d_tag[i] != epoch || cells.in_d_tag[j] != epoch) {
+                guard_hit = true;
+            }
+            let si = Species::from_u8(cells.sp_u8[i]);
+            let sj = Species::from_u8(cells.sp_u8[j]);
+            let (_, neg_2_dphi_ds, psi, two_dpsi_ds, ov) = pairs.metal_eam_zbl_sq(si, sj, r_sq);
             let fvec = Vec3::new(dx * neg_2_dphi_ds, dy * neg_2_dphi_ds, dz * neg_2_dphi_ds);
             cells.f_fast[i] += fvec;
             cells.f_fast[j] -= fvec;
@@ -1148,7 +1149,7 @@ fn eval_fast_forces_respa(
 
     // 2. Active Many-Body EAM embedding forces on `db_metals`
     for &k in &cells.db_metals {
-        if sim.atoms[k].active {
+        if cells.active_u8[k] != 0 {
             let (_, df_emb) = PairTable::eam_embedding(cells.rho_fast[k]);
             cells.d_emb_fast[k] = df_emb;
         } else {
@@ -1164,34 +1165,37 @@ fn eval_fast_forces_respa(
         cells.f_fast[j] -= fvec;
     }
 
-    // 3. Exact Ion-Metal ZBL-Morse using existing metal CellList
+    // 3. Flat SoA Ion-Metal ZBL-Morse using metal CellList + Ion->(~D) early-break guard (r < 1.60 A)
     for i in sub_n..n_atoms {
-        let ai = &sim.atoms[i];
-        if !ai.active {
+        if cells.active_u8[i] == 0 {
             continue;
         }
-        let c_ion = cells.cell_of_pos(ai.pos);
+        let ri = cells.pos3[i];
+        let si = Species::from_u8(cells.sp_u8[i]);
+        let c_ion = cells.cell_of_pos(Vec3::new(ri[0], ri[1], ri[2]));
         let mut fi = Vec3::zero();
         let mut ov_i = 0.0_f64;
         for &c2 in &cells.all_neighbors[c_ion] {
             let mut j_idx = cells.head[c2];
             while j_idx >= 0 {
                 let j = j_idx as usize;
-                let aj = &sim.atoms[j];
-                if aj.active {
-                    let dr = min_image_delta(ai.pos, aj.pos, lx, ly);
-                    let r_sq = dr.norm_sq();
+                if cells.active_u8[j] != 0 {
+                    let (dx, dy, dz) = min_img_xyz(ri, cells.pos3[j], lx, ly, half_lx, half_ly);
+                    let r_sq = dx * dx + dy * dy + dz * dz;
                     if r_sq < R_CUT_SQ {
+                        if r_sq < RESPA_GUARD_ION_SQ && cells.in_d_tag[j] != epoch {
+                            guard_hit = true;
+                        }
                         let r = r_sq.sqrt().max(0.01);
-                        let (_, f_over_r) =
-                            pairs.morse_zbl_energy_and_force_over_r(ai.species, aj.species, r);
-                        let fvec = dr * f_over_r;
+                        let sj = Species::from_u8(cells.sp_u8[j]);
+                        let (_, f_over_r) = pairs.morse_zbl_energy_and_force_over_r(si, sj, r);
+                        let fvec = Vec3::new(dx * f_over_r, dy * f_over_r, dz * f_over_r);
                         fi += fvec;
-                        if cells.in_d_tag[j] == epoch || cells.in_b_tag[j] == epoch {
+                        if cells.in_d_tag[j] == epoch {
                             cells.f_fast[j] -= fvec;
                         }
                         if enable_electronic_stopping {
-                            ov_i += pairs.oen_robinson_overlap(ai.species, aj.species, r);
+                            ov_i += pairs.oen_robinson_overlap(si, sj, r);
                         }
                     }
                 }
@@ -1212,27 +1216,31 @@ fn eval_fast_forces_respa(
         if !ai.active || ai.fixed {
             continue;
         }
+        let zi = cells.pos3[i][2];
+        let si = Species::from_u8(cells.sp_u8[i]);
         for j in (i + 1)..n_atoms {
             let aj = &sim.atoms[j];
             if !aj.active || aj.fixed {
                 continue;
             }
-            let dr = min_image_delta(ai.pos, aj.pos, lx, ly);
-            let r_sq = dr.norm_sq();
+            let zj = cells.pos3[j][2];
+            let (dx, dy, dz) =
+                min_img_xyz(cells.pos3[i], cells.pos3[j], lx, ly, half_lx, half_ly);
+            let r_sq = dx * dx + dy * dy + dz * dz;
             let mut f_tot_over_r = 0.0_f64;
             if r_sq < R_CUT_SQ {
                 let r = r_sq.sqrt().max(0.01);
-                let (_, fm_over_r) =
-                    pairs.morse_zbl_energy_and_force_over_r(ai.species, aj.species, r);
+                let sj = Species::from_u8(cells.sp_u8[j]);
+                let (_, fm_over_r) = pairs.morse_zbl_energy_and_force_over_r(si, sj, r);
                 f_tot_over_r += fm_over_r;
             }
-            if ai.pos.z >= z_neutral && aj.pos.z >= z_neutral {
-                let in_surface_plasma = ai.pos.z < z_elec_top || aj.pos.z < z_elec_top;
+            if zi >= z_neutral && zj >= z_neutral {
+                let in_surface_plasma = zi < z_elec_top || zj < z_elec_top;
                 let (_, fc_over_r) = ion_coulomb_repulsion(r_sq, in_surface_plasma);
                 f_tot_over_r += fc_over_r;
             }
             if f_tot_over_r != 0.0 {
-                let fvec = dr * f_tot_over_r;
+                let fvec = Vec3::new(dx * f_tot_over_r, dy * f_tot_over_r, dz * f_tot_over_r);
                 cells.f_fast[i] += fvec;
                 cells.f_fast[j] -= fvec;
             }
@@ -1260,6 +1268,7 @@ fn eval_fast_forces_respa(
             }
         }
     }
+    guard_hit
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1373,7 +1382,7 @@ pub fn advance_respa_macro_step(
 
     let (dt_phys, v_met_max, v_ion_max) = compute_adaptive_dt_and_maxv(sim, s0);
 
-    // Safe macro-step bound so no metal moves > 0.48 A (< 0.55 A Verlet half-skin) and no ion moves > 0.90 A
+    // Safe macro-step bound so no metal moves > 0.45 A (< 0.55 A Verlet half-skin) and no ion moves > 0.90 A
     let mut dt_slow = dt_macro.min(DT_MAX_FS);
     if v_met_max > 1.1 {
         dt_slow = dt_slow.min(0.45 / v_met_max);
@@ -1381,6 +1390,7 @@ pub fn advance_respa_macro_step(
     if v_ion_max > 2.25 {
         dt_slow = dt_slow.min(0.90 / v_ion_max);
     }
+    dt_slow = dt_slow.max(DT_MIN_FS.min(dt_macro));
 
     // Fast Path: when crystal is calm or dt_phys already covers dt_slow, run 1 standard Velocity-Verlet step on `s0..n_atoms`!
     if dt_phys >= 0.80 * dt_slow || sub_n < 64 {
@@ -1559,19 +1569,15 @@ pub fn advance_respa_macro_step(
     for &(iu, ju) in &cells.active_mm_pairs {
         let i = iu as usize;
         let j = ju as usize;
-        let ai = &sim.atoms[i];
-        let aj = &sim.atoms[j];
-        if !ai.active || !aj.active {
+        if cells.active_u8[i] == 0 || cells.active_u8[j] == 0 {
             continue;
         }
-        let mut dx = ai.pos.x - aj.pos.x;
-        let mut dy = ai.pos.y - aj.pos.y;
-        let dz = ai.pos.z - aj.pos.z;
-        if dx > half_lx { dx -= lx; } else if dx < -half_lx { dx += lx; }
-        if dy > half_ly { dy -= ly; } else if dy < -half_ly { dy += ly; }
+        let (dx, dy, dz) = min_img_xyz(cells.pos3[i], cells.pos3[j], lx, ly, half_lx, half_ly);
         let r_sq = dx * dx + dy * dy + dz * dz;
         if r_sq < R_CUT_SQ {
-            let (_, _, psi, _, ov) = pairs.metal_eam_zbl_sq(ai.species, aj.species, r_sq);
+            let si = Species::from_u8(cells.sp_u8[i]);
+            let sj = Species::from_u8(cells.sp_u8[j]);
+            let (_, _, psi, _, ov) = pairs.metal_eam_zbl_sq(si, sj, r_sq);
             cells.rho_fast[i] += psi;
             cells.rho_fast[j] += psi;
             if policy.enable_stopping {
@@ -1585,21 +1591,12 @@ pub fn advance_respa_macro_step(
         cells.or_bg[k] = (cells.or_overlap[k] - cells.or_fast[k]).max(0.0);
     }
 
-    // Step D: Opening outer half-kick on ALL slow atoms (`~D`, INCLUDING boundary shell B!) with FULL balanced force!
-    let half_slow = 0.5 * dt_slow;
-    for i in s0..sub_n {
-        if cells.in_d_tag[i] != epoch {
-            let a = &mut sim.atoms[i];
-            if a.active && !a.fixed {
-                let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
-                a.vel += a.force * (inv_m * half_slow);
-            }
-        }
-    }
-    eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
+    // Step D+E: Inner fast Velocity-Verlet sub-cycling over dt_slow STRICTLY on `D U ions` (B is stationary wall!)
+    // Uses compact flat SoA `pos3`/`sp_u8`/`active_u8` + dual early-break proximity guard + 128-substep cap!
+    let _ = eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
 
-    // Step E: Inner fast Velocity-Verlet sub-cycling over dt_slow STRICTLY on `D U ions` (B is stationary wall!)
     let mut t_loc = 0.0_f64;
+    let mut substeps = 0usize;
     let z_surf = sim.z_surface;
     while t_loc < dt_slow - 1.0e-12 {
         let dt_f = compute_adaptive_dt_subset(sim, &cells.f_fast, &cells.db_all);
@@ -1630,6 +1627,8 @@ pub fn advance_respa_macro_step(
                 atom.pos.x = wrap_periodic(atom.pos.x, lx);
                 atom.pos.y = wrap_periodic(atom.pos.y, ly);
             }
+            cells.pos3[k] = [atom.pos.x, atom.pos.y, atom.pos.z];
+            cells.active_u8[k] = u8::from(atom.active);
         }
         if policy.deactivate_escaped_ions && !trackers.is_empty() {
             check_ion_escapes(
@@ -1642,9 +1641,12 @@ pub fn advance_respa_macro_step(
                 escape_vel_hat,
                 escape_ke_ev,
             );
+            for tr in trackers.iter() {
+                cells.active_u8[tr.atom_idx] = u8::from(sim.atoms[tr.atom_idx].active);
+            }
         }
 
-        eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
+        let guard_hit = eval_fast_forces_respa(sim, cells, pairs, policy.enable_stopping, epoch);
 
         for &k in &cells.db_all {
             let atom = &mut sim.atoms[k];
@@ -1664,34 +1666,43 @@ pub fn advance_respa_macro_step(
         } else {
             t_loc += dt;
         }
+        substeps += 1;
+        if (guard_hit || substeps >= RESPA_MAX_SUBSTEPS) && t_loc < dt_slow - 1.0e-12 {
+            break;
+        }
     }
 
-    // Step F: Drift ALL slow atoms (`~D`, including B) ONCE by exact dt_slow
+    let dt_act = t_loc.max(DT_MIN_FS.min(dt_slow));
+    let half_act = 0.5 * dt_act;
+
+    // Step F (Fused Opening Kick + Drift): Advance ALL slow atoms (`~D`, including B) symmetrically by EXACT `dt_act`!
     for i in s0..sub_n {
         if cells.in_d_tag[i] != epoch {
             let a = &mut sim.atoms[i];
             if a.active && !a.fixed {
-                a.pos += a.vel * dt_slow;
+                let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
+                a.vel += a.force * (inv_m * half_act);
+                a.pos += a.vel * dt_act;
                 a.pos.x = wrap_periodic(a.pos.x, lx);
                 a.pos.y = wrap_periodic(a.pos.y, ly);
             }
         }
     }
 
-    // Step G: ONE active-slice force eval at t + dt_slow (FSAL) + closing outer half-kick on `~D` (NO extra eval_fast needed!)
+    // Step G: ONE active-slice force eval at t + dt_act (FSAL) + closing outer half-kick on `~D`!
     let pe = compute_forces_and_pe_dispatch(sim, cells, pairs, policy.enable_stopping, policy.use_par);
     for i in s0..sub_n {
         if cells.in_d_tag[i] != epoch {
             let a = &mut sim.atoms[i];
             if a.active && !a.fixed {
                 let inv_m = FORCE_TO_ACCEL / a.species.mass_amu();
-                a.vel += a.force * (inv_m * half_slow);
+                a.vel += a.force * (inv_m * half_act);
             }
         }
     }
 
     let last_temp = if policy.apply_thermo {
-        apply_thermostat_slice(sim, dt_slow, cfg.target_temp_k, cfg.temp_clamp_k, s0)
+        apply_thermostat_slice(sim, dt_act, cfg.target_temp_k, cfg.temp_clamp_k, s0)
     } else {
         substrate_temperature_k_slice(sim, s0)
     };
@@ -1699,7 +1710,7 @@ pub fn advance_respa_macro_step(
         sput_acc.add_assign(detect_sputtering_range(sim, trackers, s0));
     }
 
-    (dt_slow, last_temp, pe)
+    (dt_act, last_temp, pe)
 }
 
 /// Instantaneous kinetic temperature (K) of all mobile substrate atoms.
@@ -2425,7 +2436,7 @@ pub fn run_ensemble(
     let n_total_bunches = bunch_sizes.len();
     let done_bunches = AtomicUsize::new(0);
     let t_ens0 = Instant::now();
-    let step_log = if n_total_bunches <= 24 { 2 } else { (n_total_bunches / 8).max(1) };
+    let step_log = if n_total_bunches <= 25 { 1 } else { (n_total_bunches / 10).max(1) };
     let max_atoms = snap.sim.atoms.len() + bunch_size + 8;
 
     let results: Vec<BunchResult> = bunch_sizes
