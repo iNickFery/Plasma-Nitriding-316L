@@ -26,7 +26,7 @@ fn run_full_pipeline(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
     let pairs = PairTable::new();
 
     println!("============================================================================");
-    println!("  AISI 316L Plasma Nitriding MD Studio v4.1 (Many-Body EAM-ZBL | Rust 1.100)");
+    println!("  AISI 316L Plasma Nitriding MD Studio v4.2 (Many-Body EAM-ZBL | Rust 1.100)");
     println!("============================================================================");
     println!(
         "  Crystal   : {} atoms ({}x{}x{} FCC | 70% Fe, 18% Cr, 12% Ni)",
@@ -43,7 +43,7 @@ fn run_full_pipeline(cfg: &Config) -> Result<(), Box<dyn std::error::Error>> {
         cfg.voltage_kv, cfg.height_a, cfg.vacuum_bar
     );
     println!(
-        "  Thermostat: {:.0} K target (Berendsen rear bath, hard clamp @ {:.0} K)",
+        "  Thermostat: {:.0} K target (CSVR canonical bath, hard clamp @ {:.0} K)",
         cfg.target_temp_k, cfg.temp_clamp_k
     );
     println!("----------------------------------------------------------------------------");

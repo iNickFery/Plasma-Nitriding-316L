@@ -1,6 +1,6 @@
 [package]
 name = "plasma_nitriding_316l"
-version = "4.1.0"
+version = "4.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "10/10 Q1 Atomistic MD Studio (Many-Body EAM-ZBL + Oen-Robinson Stopping + Exact Uniform Time-Stepping + Event-Coded 3D WebGL2 & TrueType HD Video) for 1440-Atom AISI 316L"

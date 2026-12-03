@@ -1,4 +1,4 @@
-name: "04 | True 1:1 Scale 3D Video Studio & 5-Min Multi-Angle Documentary [Auto-Linked to WF01+02+03]"
+name: "04 | True 1:1 Scale 3D Video Studio & 5-Min Multi-Angle Documentary [Auto-Linked to WF01A+02+03]"
 
 on:
   workflow_dispatch:
@@ -86,7 +86,7 @@ env:
 
 jobs:
   build:
-    name: "Build, 20 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    name: "Build, 21 Self-Tests & Auto-Fetch WF01A Locked Parameters"
     runs-on: ubuntu-latest
     timeout-minutes: 359
     outputs:
@@ -101,7 +101,7 @@ jobs:
       cells_z: ${{ steps.resolve.outputs.cells_z }}
     steps:
       - uses: actions/checkout@v4
-      - name: Auto-resolve parameters from latest successful WF01 (or manual override)
+      - name: Auto-resolve parameters from latest successful WF01A (or manual override)
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -146,7 +146,7 @@ jobs:
           else:
               cmd = [
                   "gh", "run", "list",
-                  "--workflow", "01_angle_zoom_opt.yml",
+                  "--workflow", "01a_angle_zoom_val.yml",
                   "--status", "success",
                   "--limit", "20",
                   "--json", "databaseId,event",
@@ -268,7 +268,7 @@ jobs:
           retention-days: 14
 
   cinema-5min-1080p:
-    name: "Render 5-Minute (300s) Full-HD 1080p Multi-Angle Documentary (Auto-Populated from WF01 + WF02 + WF03)"
+    name: "Render 5-Minute (300s) Full-HD 1080p Multi-Angle Documentary (Auto-Populated from WF01A + WF01B + WF02 + WF03)"
     needs: [build]
     if: ${{ inputs.render_documentary_5min == true }}
     runs-on: ubuntu-latest
@@ -281,7 +281,7 @@ jobs:
           name: wf04-bin
           path: target/release
       - run: chmod +x target/release/plasma_nitriding_316l
-      - name: Auto-download latest completed WF01 + WF02 + WF03 bundles for Chapters 4-7
+      - name: Auto-download latest completed WF01A + WF01B + WF02 + WF03 bundles for Chapters 4-7
         env:
           GH_TOKEN: ${{ github.token }}
           IN_WF01_RUN_ID: ${{ inputs.wf01_run_id }}
@@ -320,26 +320,42 @@ jobs:
 
           loaded_log = []
 
-          # 1. Fetch WF01 (Angle Zoom + Validation + 8D Optimization)
-          r1 = fetch_latest_bundle("01_angle_zoom_opt.yml", "WF01-46k-AngleZoom-8DOpt-Bundle", "dl_wf01", os.environ.get("IN_WF01_RUN_ID", "").strip())
-          if r1:
-              z1 = "dl_wf01/WF01_46k_AngleZoom_8DOpt_Bundle.zip"
-              if os.path.exists(z1):
-                  with zipfile.ZipFile(z1) as zf:
-                      zf.extractall("unp_wf01")
+          # 1A. Fetch WF01A (Angle Zoom 0.01 deg + Validation)
+          r1a = fetch_latest_bundle("01a_angle_zoom_val.yml", "WF01A-46k-AngleZoom-Val-Bundle", "dl_wf01a", os.environ.get("IN_WF01_RUN_ID", "").strip())
+          if r1a:
+              z1a = "dl_wf01a/WF01A_46k_AngleZoom_Val_Bundle.zip"
+              if os.path.exists(z1a):
+                  with zipfile.ZipFile(z1a) as zf:
+                      zf.extractall("unp_wf01a")
                   for src_sub, dst_sub in [
-                      ("unp_wf01/02_validation", "cinema_in/02_validation"),
-                      ("unp_wf01/03_optimization", "cinema_in/03_optimization"),
-                      ("unp_wf01/01_angle_zoom", "cinema_in/04_production"),
+                      ("unp_wf01a/02_validation", "cinema_in/02_validation"),
+                      ("unp_wf01a/01_angle_zoom", "cinema_in/04_production"),
                   ]:
                       if os.path.isdir(src_sub):
                           for fn in os.listdir(src_sub):
                               sp = os.path.join(src_sub, fn)
                               if os.path.isfile(sp):
                                   shutil.copy2(sp, os.path.join(dst_sub, fn))
-                  loaded_log.append(f"- **WF01 (Angle Zoom + 8D Opt + Validation):** Auto-loaded from Run `#{r1}`")
+                  loaded_log.append(f"- **WF01A (Angle Zoom + Validation):** Auto-loaded from Run `#{r1a}`")
           else:
-              loaded_log.append("- **WF01:** Not found yet (chapters 4-6 will render schematic fallback)")
+              loaded_log.append("- **WF01A:** Not found yet (chapters 4-5 will render schematic fallback)")
+
+          # 1B. Fetch WF01B (8D Closed-Loop RBF + L-SHADE Optimization)
+          r1b = fetch_latest_bundle("01b_opt_8d_lshade.yml", "WF01B-46k-8DOpt-Bundle", "dl_wf01b")
+          if r1b:
+              z1b = "dl_wf01b/WF01B_46k_8DOpt_Bundle.zip"
+              if os.path.exists(z1b):
+                  with zipfile.ZipFile(z1b) as zf:
+                      zf.extractall("unp_wf01b")
+                  src1b = "unp_wf01b/03_optimization"
+                  if os.path.isdir(src1b):
+                      for fn in os.listdir(src1b):
+                          sp = os.path.join(src1b, fn)
+                          if os.path.isfile(sp):
+                              shutil.copy2(sp, os.path.join("cinema_in/03_optimization", fn))
+                  loaded_log.append(f"- **WF01B (8D Closed-Loop L-SHADE Opt):** Auto-loaded from Run `#{r1b}`")
+          else:
+              loaded_log.append("- **WF01B:** Not found yet (chapter 6 will render schematic fallback)")
 
           # 2. Fetch WF02 (800 Independent 46k-Atom Trials)
           r2 = fetch_latest_bundle("02_trials_800_thick.yml", "WF02-46k-800Trials-Bundle", "dl_wf02")

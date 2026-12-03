@@ -1795,7 +1795,7 @@ impl<'a> CinemaStudio<'a> {
                 y += 58.0;
             }
             fill_rect_alpha(rgb, rx0 + 24, 838, rx1 - 24, 839, C_BORDER, 1.0);
-            draw_text(rgb, &self.font, (rx0 + 24) as f32, 854.0, 17.5, "ULTRA-HPC ZERO-LOSS MD ENGINE (v4.1)", C_DIFF);
+            draw_text(rgb, &self.font, (rx0 + 24) as f32, 854.0, 17.5, "ULTRA-HPC ZERO-LOSS MD ENGINE (v4.2)", C_DIFF);
             draw_text(rgb, &self.font, (rx0 + 24) as f32, 884.0, 15.5, "• 768-Bin Quintic Hermite r2 EAM (<4e-13 eV)", C_TEXT);
             draw_text(rgb, &self.font, (rx0 + 24) as f32, 912.0, 15.5, "• Symplectic r-RESPA + Dual Disp+Accel Verlet", C_TEXT);
             draw_text(rgb, &self.font, (rx0 + 24) as f32, 940.0, 15.5, "• Exact CSVR Canonical Thermostat (300/500 K)", C_TEXT);

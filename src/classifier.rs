@@ -257,9 +257,19 @@ fn check_sputter_atom(
 /// Detects substrate metal atoms (Fe, Cr, Ni) cleanly ejected into vacuum above `z_surface + 3.8 A`
 /// with outward velocity, attributing the sputter event to the nearest incident N+ ion.
 pub fn detect_sputtering(sim: &mut SimulationBox, trackers: &mut [IonTracker]) -> SputterEvents {
+    detect_sputtering_range(sim, trackers, 0)
+}
+
+/// Active-slice sputter detector: inspects only `start_idx..sim.substrate_count` (never scans buried bulk!).
+pub fn detect_sputtering_range(
+    sim: &mut SimulationBox,
+    trackers: &mut [IonTracker],
+    start_idx: usize,
+) -> SputterEvents {
     let mut ev = SputterEvents::default();
     let escape_z = sim.z_surface + 3.8;
-    for sub_idx in 0..sim.substrate_count {
+    let s0 = start_idx.min(sim.substrate_count);
+    for sub_idx in s0..sim.substrate_count {
         check_sputter_atom(sim, trackers, sub_idx, escape_z, &mut ev);
     }
     ev

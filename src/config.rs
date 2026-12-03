@@ -1,4 +1,4 @@
-//! Simulation configuration and zero-dependency CLI parser for the v4.1 (10/10 physics)
+//! Simulation configuration and zero-dependency CLI parser for the v4.2 (10/10 physics)
 //! 1440-atom AISI 316L plasma nitriding MD simulator.
 
 #[derive(Clone, Debug)]
@@ -200,7 +200,7 @@ impl Config {
 }
 
 pub const HELP: &str = "\
-plasma_nitriding_316l v4.1 - Many-Body EAM-ZBL + Oen-Robinson MD Simulator & Closed-Loop 8D L-SHADE Studio
+plasma_nitriding_316l v4.2 - Many-Body EAM-ZBL + Oen-Robinson MD Simulator & Closed-Loop 8D L-SHADE Studio
 
 USAGE:
     plasma_nitriding_316l run       [options]   full pipeline: single -> 10k ensemble -> sweep -> dose -> 3D movie -> 8 Q1 plots
@@ -213,7 +213,7 @@ USAGE:
     plasma_nitriding_316l aggregate-trials --in-dir DIR --out OUT  merge & audit all 800 trials + Q1 Figs 9-10
     plasma_nitriding_316l dose      [options]   sequential cumulative-dose nitriding evolution on one evolving 1440-atom crystal
     plasma_nitriding_316l optimize  [options]   closed-loop MD-calibrated RBF Surrogate + 8D L-SHADE + Active Learning infill
-    plasma_nitriding_316l check     [options]   20-test Many-Body EAM-ZBL & Oen-Robinson physics self-test suite
+    plasma_nitriding_316l check     [options]   21-test Many-Body EAM-ZBL & Oen-Robinson physics self-test suite
     plasma_nitriding_316l validate       --out DIR              1440-atom high-precision validation (all 8 cases)
     plasma_nitriding_316l validate-case  --case-id K --out DIR  run 1 of 8 validation cases (parallel runner worker)
     plasma_nitriding_316l merge-validate --in-dir IN --out DIR  merge all 8 validation cases into validation.{csv,md}

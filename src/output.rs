@@ -182,7 +182,7 @@ pub fn write_summary(
     elapsed_s: f64,
 ) -> IoResult<()> {
     let mut f = BufWriter::new(File::create(format!("{dir}/summary.txt"))?);
-    writeln!(f, "AISI 316L Plasma Nitriding Atomistic MD Studio v4.1 (Many-Body EAM-ZBL)")?;
+    writeln!(f, "AISI 316L Plasma Nitriding Atomistic MD Studio v4.2 (Many-Body EAM-ZBL)")?;
     writeln!(f, "==========================================================================")?;
     writeln!(
         f,
@@ -204,7 +204,7 @@ pub fn write_summary(
     )?;
     writeln!(
         f,
-        "Thermostat Regulation:    Target = {:.0} K (Berendsen bath, hard clamp @ {:.0} K)",
+        "Thermostat Regulation:    Target = {:.0} K (CSVR canonical bath, hard clamp @ {:.0} K)",
         cfg.target_temp_k, cfg.temp_clamp_k
     )?;
     writeln!(

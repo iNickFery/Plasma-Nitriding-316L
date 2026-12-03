@@ -1,0 +1,558 @@
+name: "01A | Angle Zoom (0.01 deg) + Physical Validation [10x10x115 = 46,000 Atoms]"
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "src/**"
+      - "assets/**"
+      - "Cargo.toml"
+      - ".github/workflows/**"
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "Ion statistics preset for 46,000-atom crystal (quick=200, standard=400, publication=800 ions/angle)"
+        required: true
+        default: "standard"
+        type: choice
+        options:
+          - quick
+          - standard
+          - publication
+      cells_x:
+        description: "FCC supercell X unit cells (default: 10 -> 3.59 nm)"
+        required: true
+        default: "10"
+        type: string
+      cells_y:
+        description: "FCC supercell Y unit cells (default: 10 -> 3.59 nm)"
+        required: true
+        default: "10"
+        type: string
+      cells_z:
+        description: "FCC supercell Z unit cells (default: 115 -> 41.29 nm, 46,000 atoms)"
+        required: true
+        default: "115"
+        type: string
+      voltage_kv:
+        description: "Negative cathode bias voltage in kV"
+        required: true
+        default: "10.0"
+        type: string
+      bunch_size:
+        description: "Concurrent ions per micro-bunch (default: 40 for 10x10 surface)"
+        required: true
+        default: "40"
+        type: string
+      run_validation:
+        description: "Run 8-Runner physical validation on 46,000-atom crystal"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=x86-64-v3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+
+jobs:
+  build-and-check:
+    name: "Build (Rust 1.100 AVX2+LTO-fat) & 21 Ultra-HPC Zero-Loss Physics Self-Tests"
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      validate_ions: ${{ steps.plan.outputs.validate_ions }}
+      sweep_ions: ${{ steps.plan.outputs.sweep_ions }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.0"
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Static analysis (clippy)
+        continue-on-error: true
+        run: cargo clippy --all-targets
+      - name: Build AVX2+LTO-fat release binary
+        run: cargo build --release
+      - name: Run 21-test ultra-HPC zero-loss physics & active-horizon self-test suite
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l check --threads "$(nproc)" | tee check_report.txt
+      - name: Resolve 46,000-atom ion preset
+        id: plan
+        env:
+          PRESET: ${{ inputs.preset }}
+        run: |
+          python3 - <<'PY'
+          import os
+          p = os.environ.get("PRESET") or "standard"
+          cfg = {
+              "quick":       (200, 200),
+              "standard":    (400, 400),
+              "publication": (800, 800),
+          }.get(p, (400, 400))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"validate_ions={cfg[0]}\n")
+              out.write(f"sweep_ions={cfg[1]}\n")
+          PY
+      - name: Publish Self-Test Summary
+        run: |
+          {
+            echo "## WF01A: Build & 21 Ultra-HPC Zero-Loss Physics Self-Tests"
+            echo '```text'
+            cat check_report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release/plasma_nitriding_316l
+          retention-days: 3
+
+  val-matrix:
+    name: "Validation [Runner ${{ matrix.label }} | 46k Atoms]"
+    needs: [build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_validation == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { id: 0, label: "00_voltage_2kV" }
+          - { id: 1, label: "01_voltage_5kV" }
+          - { id: 2, label: "02_voltage_10kV" }
+          - { id: 3, label: "03_voltage_15kV" }
+          - { id: 4, label: "04_seedA_300K" }
+          - { id: 5, label: "05_seedB_300K" }
+          - { id: 6, label: "06_plane111_az45" }
+          - { id: 7, label: "07_temp_450K" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l validate-case \
+            --case-id "${{ matrix.id }}" \
+            --out "val_out_${{ matrix.id }}" \
+            --threads "$(nproc)" \
+            --cells-x "${{ inputs.cells_x }}" --cells-y "${{ inputs.cells_y }}" --cells-z "${{ inputs.cells_z }}" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --bunch-size "${{ inputs.bunch_size }}" \
+            --angle-deg "0.0" \
+            --validate-ions "${{ needs.build-and-check.outputs.validate_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-val-${{ matrix.id }}
+          path: val_out_${{ matrix.id }}/
+          retention-days: 7
+
+  val-merge:
+    name: "Merge 8 Validation Runners (46k Atoms)"
+    needs: [build-and-check, val-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_validation == true && needs.val-matrix.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-val-*
+          path: all_val
+          merge-multiple: false
+      - run: ./target/release/plasma_nitriding_316l merge-validate --in-dir all_val --out res_val --threads "$(nproc)"
+      - run: cat res_val/validation.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-validation-final
+          path: res_val/
+          retention-days: 30
+
+  gate-zoom1:
+    name: "Stagger Gate (15s -> Queue Angle Zoom L1 after Validation)"
+    needs: [build-and-check]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - run: |
+          if [ "${{ inputs.run_validation }}" = "true" ]; then
+            echo "Staggering 15s so val-matrix (8 jobs) launches ahead of zoom1-matrix..."
+            sleep 15
+          fi
+
+  zoom1-matrix:
+    name: "Zoom L1 [1.00 deg | ${{ matrix.angle }} deg | 46k Atoms]"
+    needs: [build-and-check, gate-zoom1]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        include:
+          - { tag: "00", angle: "0.00" }
+          - { tag: "01", angle: "1.00" }
+          - { tag: "02", angle: "2.00" }
+          - { tag: "03", angle: "3.00" }
+          - { tag: "04", angle: "4.00" }
+          - { tag: "05", angle: "5.00" }
+          - { tag: "06", angle: "6.00" }
+          - { tag: "07", angle: "7.00" }
+          - { tag: "08", angle: "8.00" }
+          - { tag: "09", angle: "9.00" }
+          - { tag: "10", angle: "10.00" }
+          - { tag: "11", angle: "11.00" }
+          - { tag: "12", angle: "12.00" }
+          - { tag: "13", angle: "13.00" }
+          - { tag: "14", angle: "14.00" }
+          - { tag: "15", angle: "15.00" }
+          - { tag: "16", angle: "16.00" }
+          - { tag: "17", angle: "17.00" }
+          - { tag: "18", angle: "18.00" }
+          - { tag: "19", angle: "19.00" }
+          - { tag: "20", angle: "20.00" }
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z1_${{ matrix.tag }}" --threads "$(nproc)" \
+            --cells-x "${{ inputs.cells_x }}" --cells-y "${{ inputs.cells_y }}" --cells-z "${{ inputs.cells_z }}" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --bunch-size "${{ inputs.bunch_size }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-z1-${{ matrix.tag }}
+          path: out_z1_${{ matrix.tag }}/
+          retention-days: 7
+
+  zoom1-pick:
+    name: "Zoom L1 Pick -> Build 0.10-deg Parallel Matrix (19 Runners)"
+    needs: [build-and-check, zoom1-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      best_angle: ${{ steps.pick.outputs.best_angle }}
+      best_eff: ${{ steps.pick.outputs.best_eff }}
+      next_matrix: ${{ steps.pick.outputs.next_matrix }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-z1-*
+          path: z1_dir
+          merge-multiple: false
+      - id: pick
+        run: |
+          python3 - <<'PY'
+          import csv, glob, json, os
+          files = sorted(glob.glob("z1_dir/**/sweep_angle.csv", recursive=True))
+          rows = []
+          for fp in files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          assert rows, "No sweep_angle.csv files found in z1_dir!"
+          rows.sort(key=lambda x: x["angle"])
+          best = max(rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+          center = best["angle"]
+          step, half_cnt = 0.1, 9
+          start = round(center - half_cnt * step, 6)
+          end = round(center + half_cnt * step, 6)
+          if start < 0.0:
+              start = 0.0
+          elif end > 90.0:
+              start = round(90.0 - 2 * half_cnt * step, 6)
+          next_angles = [round(start + k * step, 4) for k in range(2 * half_cnt + 1)]
+          matrix_obj = {"include": [{"tag": f"{k:02d}", "angle": f"{a:.2f}"} for k, a in enumerate(next_angles)]}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"best_angle={center:.2f}\n")
+              out.write(f"best_eff={best['eff']:.3f}\n")
+              out.write("next_matrix=" + json.dumps(matrix_obj, separators=(",", ":")) + "\n")
+          lines = [
+              f"## Angle Zoom Level 1 Winner -> `{center:.2f} deg` (Eff = **{best['eff']:.2f}%**, Trap = {best['trap']:.2f}%, Sput = {best['sput']:.2f}%)\n",
+              f"- **Next Parallel Zoom Window ({len(next_angles)} Runners @ step `0.10 deg`):** `{next_angles[0]:.2f} deg` .. `{next_angles[-1]:.2f} deg`\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) | Mean Depth (A) |",
+              "|---:|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in rows:
+              mark = " **" if abs(r["angle"] - center) < 1e-4 else " "
+              endm = "**" if abs(r["angle"] - center) < 1e-4 else ""
+              lines.append(f"|{mark}{r['angle']:.2f}{endm} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{mark}{r['eff']:.2f}{endm} | {r['depth']:.1f} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("\n".join(lines) + "\n")
+          PY
+
+  zoom2-matrix:
+    name: "Zoom L2 [0.10 deg | ${{ matrix.angle }} deg | 46k Atoms]"
+    needs: [build-and-check, zoom1-pick]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.zoom1-pick.outputs.next_matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z2_${{ matrix.tag }}" --threads "$(nproc)" \
+            --cells-x "${{ inputs.cells_x }}" --cells-y "${{ inputs.cells_y }}" --cells-z "${{ inputs.cells_z }}" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --bunch-size "${{ inputs.bunch_size }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-z2-${{ matrix.tag }}
+          path: out_z2_${{ matrix.tag }}/
+          retention-days: 7
+
+  zoom2-pick:
+    name: "Zoom L2 Pick -> Build 0.01-deg Parallel Matrix (19 Runners)"
+    needs: [build-and-check, zoom2-matrix]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    outputs:
+      best_angle: ${{ steps.pick.outputs.best_angle }}
+      best_eff: ${{ steps.pick.outputs.best_eff }}
+      next_matrix: ${{ steps.pick.outputs.next_matrix }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-z2-*
+          path: z2_dir
+          merge-multiple: false
+      - id: pick
+        run: |
+          python3 - <<'PY'
+          import csv, glob, json, os
+          files = sorted(glob.glob("z2_dir/**/sweep_angle.csv", recursive=True))
+          rows = []
+          for fp in files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          assert rows, "No sweep_angle.csv files found in z2_dir!"
+          rows.sort(key=lambda x: x["angle"])
+          best = max(rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+          center = best["angle"]
+          step, half_cnt = 0.01, 9
+          start = round(center - half_cnt * step, 6)
+          end = round(center + half_cnt * step, 6)
+          if start < 0.0:
+              start = 0.0
+          elif end > 90.0:
+              start = round(90.0 - 2 * half_cnt * step, 6)
+          next_angles = [round(start + k * step, 4) for k in range(2 * half_cnt + 1)]
+          matrix_obj = {"include": [{"tag": f"{k:02d}", "angle": f"{a:.2f}"} for k, a in enumerate(next_angles)]}
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"best_angle={center:.2f}\n")
+              out.write(f"best_eff={best['eff']:.3f}\n")
+              out.write("next_matrix=" + json.dumps(matrix_obj, separators=(",", ":")) + "\n")
+          lines = [
+              f"## Angle Zoom Level 2 Winner -> `{center:.2f} deg` (Eff = **{best['eff']:.2f}%**, Trap = {best['trap']:.2f}%, Sput = {best['sput']:.2f}%)\n",
+              f"- **Next Parallel Zoom Window ({len(next_angles)} Runners @ step `0.01 deg`):** `{next_angles[0]:.2f} deg` .. `{next_angles[-1]:.2f} deg`\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) | Mean Depth (A) |",
+              "|---:|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in rows:
+              mark = " **" if abs(r["angle"] - center) < 1e-4 else " "
+              endm = "**" if abs(r["angle"] - center) < 1e-4 else ""
+              lines.append(f"|{mark}{r['angle']:.2f}{endm} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{mark}{r['eff']:.2f}{endm} | {r['depth']:.1f} |")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write("\n".join(lines) + "\n")
+          PY
+
+  zoom3-matrix:
+    name: "Zoom L3 [0.01 deg | ${{ matrix.angle }} deg | 46k Atoms]"
+    needs: [build-and-check, zoom2-pick]
+    if: ${{ github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.zoom2-pick.outputs.next_matrix) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - run: |
+          ./target/release/plasma_nitriding_316l sweep-angle \
+            --out "out_z3_${{ matrix.tag }}" --threads "$(nproc)" \
+            --cells-x "${{ inputs.cells_x }}" --cells-y "${{ inputs.cells_y }}" --cells-z "${{ inputs.cells_z }}" \
+            --voltage-kv "${{ inputs.voltage_kv }}" \
+            --bunch-size "${{ inputs.bunch_size }}" \
+            --angle-deg "${{ matrix.angle }}" \
+            --sweep-ions "${{ needs.build-and-check.outputs.sweep_ions }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wf01a-z3-${{ matrix.tag }}
+          path: out_z3_${{ matrix.tag }}/
+          retention-days: 7
+
+  bundle-wf01a:
+    name: "Merge All 3 Zoom Levels (59 Runners) & Export Auto-Link Params for WF02/WF03/WF04"
+    needs: [build-and-check, val-merge, zoom1-pick, zoom2-pick, zoom3-matrix]
+    if: always() && github.event_name == 'workflow_dispatch' && needs.zoom3-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 359
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wf01a-bin
+          path: target/release
+      - run: chmod +x target/release/plasma_nitriding_316l
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-z1-*
+          path: all_zoom/L1
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-z2-*
+          path: all_zoom/L2
+          merge-multiple: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wf01a-z3-*
+          path: all_zoom/L3
+          merge-multiple: false
+      - if: ${{ needs.val-merge.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: wf01a-validation-final
+          path: bundle/02_validation
+      - name: Merge 3-Level Zoom, Plot Fig. 4 & Export locked_params.json
+        env:
+          L1_ANG: ${{ needs.zoom1-pick.outputs.best_angle }}
+          L1_EFF: ${{ needs.zoom1-pick.outputs.best_eff }}
+          L2_ANG: ${{ needs.zoom2-pick.outputs.best_angle }}
+          L2_EFF: ${{ needs.zoom2-pick.outputs.best_eff }}
+          IN_VOLTAGE_KV: ${{ inputs.voltage_kv }}
+          IN_CELLS_X: ${{ inputs.cells_x }}
+          IN_CELLS_Y: ${{ inputs.cells_y }}
+          IN_CELLS_Z: ${{ inputs.cells_z }}
+        run: |
+          set -euo pipefail
+          ./target/release/plasma_nitriding_316l merge-sweep \
+            --in-dir all_zoom --out bundle/01_angle_zoom --threads "$(nproc)" \
+            --cells-x "${{ inputs.cells_x }}" --cells-y "${{ inputs.cells_y }}" --cells-z "${{ inputs.cells_z }}" \
+            --voltage-kv "${{ inputs.voltage_kv }}"
+          python3 - <<'PY'
+          import csv, glob, json, os
+          l3_files = sorted(glob.glob("all_zoom/L3/**/sweep_angle.csv", recursive=True))
+          rows = []
+          for fp in l3_files:
+              with open(fp) as f:
+                  for r in csv.DictReader(f):
+                      rows.append({
+                          "angle": float(r["angle_deg"]),
+                          "diff": float(r["diffuse_pct"]),
+                          "trap": float(r["trap_pct"]),
+                          "refl": float(r["reflect_pct"]),
+                          "dev": float(r["deviate_pct"]),
+                          "sput": float(r["sputter_pct"]),
+                          "eff": float(r["hardening_efficiency_pct"]),
+                          "depth": float(r["mean_implanted_depth_a"]),
+                      })
+          rows.sort(key=lambda x: x["angle"])
+          best = max(rows, key=lambda x: (round(x["eff"], 4), -round(x["sput"], 4), -round(x["refl"], 4), round(x["depth"], 4), -x["angle"]))
+          lines = [
+              "# WF01A Final Locked 0.01-deg Optimal Angle (46,000-Atom Crystal)\n",
+              f"- **Level 1 (`1.00 deg`):** `{os.environ['L1_ANG']} deg` (Eff = `{os.environ['L1_EFF']}%`)",
+              f"- **Level 2 (`0.10 deg`):** `{os.environ['L2_ANG']} deg` (Eff = `{os.environ['L2_EFF']}%`)",
+              f"- **Level 3 (`0.01 deg`) WINNER -> AUTO-LINKED TO WF02 / WF03 / WF04:** **`{best['angle']:.2f}`** deg (Eff = **{best['eff']:.2f}%**, Trap = {best['trap']:.2f}%, Sput = {best['sput']:.2f}%, Depth = {best['depth']:.1f} A)\n",
+              "| Angle (deg) | Diffuse (%) | Trap (%) | Reflect (%) | Deviate (%) | Sputter (%) | Hardening Eff (%) | Mean Depth (A) |",
+              "|---:|---:|---:|---:|---:|---:|---:|---:|",
+          ]
+          for r in rows:
+              m = " **" if abs(r["angle"] - best["angle"]) < 1e-4 else " "
+              e = "**" if abs(r["angle"] - best["angle"]) < 1e-4 else ""
+              lines.append(f"|{m}{r['angle']:.2f}{e} | {r['diff']:.2f} | {r['trap']:.2f} | {r['refl']:.2f} | {r['dev']:.2f} | {r['sput']:.2f} |{m}{r['eff']:.2f}{e} | {r['depth']:.1f} |")
+          md = "\n".join(lines) + "\n"
+          open("bundle/01_angle_zoom/LOCKED_OPTIMAL_ANGLE.md", "w").write(md)
+          locked = {
+              "angle_deg": f"{best['angle']:.2f}",
+              "azimuth_deg": "0.0",
+              "voltage_kv": os.environ["IN_VOLTAGE_KV"],
+              "temp_k": "300.0",
+              "height_a": "5.0",
+              "tilt_y_deg": "0.0",
+              "beam_div_deg": "1.6",
+              "cells_x": os.environ["IN_CELLS_X"],
+              "cells_y": os.environ["IN_CELLS_Y"],
+              "cells_z": os.environ["IN_CELLS_Z"],
+              "best_eff_pct": f"{best['eff']:.3f}",
+              "best_sput_pct": f"{best['sput']:.3f}",
+              "mean_depth_a": f"{best['depth']:.2f}",
+          }
+          os.makedirs("wf01_params_out", exist_ok=True)
+          json.dump(locked, open("wf01_params_out/locked_params.json", "w"), indent=2)
+          json.dump(locked, open("bundle/01_angle_zoom/locked_params.json", "w"), indent=2)
+          open("wf01_params_out/LOCKED_OPTIMAL_ANGLE.md", "w").write(md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(md)
+          PY
+      - name: Upload Auto-Link Parameters Artifact for WF02 / WF03 / WF04
+        uses: actions/upload-artifact@v4
+        with:
+          name: wf01-locked-params
+          path: wf01_params_out/
+          retention-days: 90
+      - run: cd bundle && zip -r ../WF01A_46k_AngleZoom_Val_Bundle.zip .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WF01A-46k-AngleZoom-Val-Bundle
+          path: |
+            bundle/01_angle_zoom/LOCKED_OPTIMAL_ANGLE.md
+            WF01A_46k_AngleZoom_Val_Bundle.zip
+          retention-days: 30

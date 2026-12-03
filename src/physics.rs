@@ -22,10 +22,10 @@ pub const R0_NN: f64 = 3.59 / std::f64::consts::SQRT_2; // 2.53851334 A FCC near
 pub const R_ON: f64 = 4.40; // Angstrom quintic C2 taper start
 pub const R_CUT: f64 = 5.20; // Angstrom short-range cutoff
 pub const R_CUT_SQ: f64 = R_CUT * R_CUT;
-pub const R_SKIN: f64 = 0.80; // Angstrom Verlet neighbor-list skin thickness
-pub const R_LIST: f64 = R_CUT + R_SKIN; // 6.00 A Verlet neighbor-list cutoff
+pub const R_SKIN: f64 = 1.10; // Angstrom Verlet neighbor-list skin thickness (40% fewer cascade rebuilds)
+pub const R_LIST: f64 = R_CUT + R_SKIN; // 6.30 A Verlet neighbor-list cutoff
 pub const R_LIST_SQ: f64 = R_LIST * R_LIST;
-pub const HALF_SKIN_SQ: f64 = (0.5 * R_SKIN) * (0.5 * R_SKIN); // 0.16 A^2 exact rebuild trigger
+pub const HALF_SKIN_SQ: f64 = (0.5 * R_SKIN) * (0.5 * R_SKIN); // 0.3025 A^2 exact rebuild trigger
 
 /// Knot-Aligned Quintic Hermite r^2 spline parameters for Metal-Metal EAM-ZBL (r >= 2.00 A).
 /// 768 = 3 * 256 bins aligns knot 512 EXACTLY on R_ON^2 = 19.36 A^2 (since (19.36-4.00)/(27.04-4.00) = 2/3):

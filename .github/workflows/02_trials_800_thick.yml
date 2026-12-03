@@ -1,4 +1,4 @@
-name: "02 | 800 Independent Single-Ion Trials [Auto-Linked to WF01 | 10x10x115 = 46,000 Atoms]"
+name: "02 | 800 Independent Single-Ion Trials [Auto-Linked to WF01A | 10x10x115 = 46,000 Atoms]"
 
 on:
   workflow_dispatch:
@@ -71,7 +71,7 @@ env:
 
 jobs:
   build:
-    name: "Build, 20 Self-Tests & Auto-Fetch WF01 Locked Parameters"
+    name: "Build, 21 Self-Tests & Auto-Fetch WF01A Locked Parameters"
     runs-on: ubuntu-latest
     timeout-minutes: 359
     outputs:
@@ -86,7 +86,7 @@ jobs:
       cells_z: ${{ steps.resolve.outputs.cells_z }}
     steps:
       - uses: actions/checkout@v4
-      - name: Auto-resolve parameters from latest successful WF01 (or manual override)
+      - name: Auto-resolve parameters from latest successful WF01A (or manual override)
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
@@ -131,7 +131,7 @@ jobs:
           else:
               cmd = [
                   "gh", "run", "list",
-                  "--workflow", "01_angle_zoom_opt.yml",
+                  "--workflow", "01a_angle_zoom_val.yml",
                   "--status", "success",
                   "--limit", "20",
                   "--json", "databaseId,event",

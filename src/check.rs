@@ -1,4 +1,4 @@
-//! 20-Test Ultra-HPC Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
+//! 21-Test Ultra-HPC Physics & Numerics Self-Test Suite (`check`) for v2.0 Many-Body EAM-ZBL + Oen-Robinson MD:
 //! 1. Exact 1440-atom FCC AISI 316L stoichiometry & supercell dimensions
 //! 2. Exact analytic vs finite-difference derivatives for Many-Body EAM-ZBL & ZBL-Morse
 //! 3. Genuine Many-Body Metallic Bonding: Positive Cauchy pressure (C12 - C44 > 0) & mechanical stability
@@ -33,7 +33,7 @@ use crate::solver::{
 use crate::trials::wilson_95_ci_pct;
 
 pub fn run_self_tests(base_cfg: &Config) -> bool {
-    println!("Running plasma_nitriding_316l v4.1 physics & numerics self-test (20 tests)...");
+    println!("Running plasma_nitriding_316l v4.2 physics & numerics self-test (21 tests)...");
     let pairs = PairTable::new();
     let mut all_ok = true;
 
@@ -747,7 +747,7 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
         deactivate_escaped_ions: false,
     };
     while t_r < t_cmp - 1e-12 {
-        let rem = (t_cmp - t_r).min(0.25);
+        let rem = (t_cmp - t_r).min(0.40);
         let (dt_adv, _, pe_now) = advance_respa_macro_step(
             &mut sim_respa, &mut c_rsp, &pairs, &mut empty_tr, base_cfg, pol20, rem, t_r,
             &mut empty_sp, &mut d_vh, &mut d_ke,
@@ -777,10 +777,43 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
     );
     all_ok &= t20_ok;
 
+    // Test 21: Monotonic Active-Depth Horizon (3-cell frozen support buffer = 10.77 A > 2*R_CUT)
+    // Must reproduce FULL-CRYSTAL Many-Body EAM-ZBL forces on every active atom to machine epsilon (< 1e-12 eV/A)!
+    let mut sim_h_full = build_steel_316l(4, 4, 16, 123, 300.0);
+    // Add thermal displacements to break symmetry
+    for a in &mut sim_h_full.atoms {
+        if !a.fixed {
+            a.pos += a.vel * 12.0;
+            a.pos.x = wrap_periodic(a.pos.x, sim_h_full.lx);
+            a.pos.y = wrap_periodic(a.pos.y, sim_h_full.ly);
+        }
+    }
+    let mut sim_h_slice = sim_h_full.clone();
+    let mut c_hf = CellList::new(sim_h_full.lx, sim_h_full.ly, sim_h_full.lz, sim_h_full.atoms.len());
+    let _ = compute_forces_and_pe(&mut sim_h_full, &mut c_hf, &pairs, false);
+
+    let mut c_hs = CellList::new(sim_h_slice.lx, sim_h_slice.ly, sim_h_slice.lz, sim_h_slice.atoms.len());
+    let iz_cut = 9usize;
+    let sub_s21 = iz_cut * sim_h_slice.cells_x * sim_h_slice.cells_y * 4;
+    c_hs.set_horizon_iz(&sim_h_slice, iz_cut);
+    let _ = compute_forces_and_pe(&mut sim_h_slice, &mut c_hs, &pairs, false);
+
+    let mut max_hf_diff = 0.0_f64;
+    for i in sub_s21..sim_h_full.substrate_count {
+        max_hf_diff = max_hf_diff.max((sim_h_full.atoms[i].force - sim_h_slice.atoms[i].force).norm());
+    }
+    let t21_ok = max_hf_diff < 1.0e-12;
+    println!(
+        "  [{}] Test 21 - Active-Depth Horizon (3-cell exact EAM buffer): max |dF| on active slice = {:.3e} eV/A (machine eps!)",
+        if t21_ok { "PASS" } else { "FAIL" },
+        max_hf_diff
+    );
+    all_ok &= t21_ok;
+
     println!(
         "Self-test result: {}",
         if all_ok {
-            "ALL 20 TESTS PASSED"
+            "ALL 21 TESTS PASSED"
         } else {
             "FAILED"
         }
