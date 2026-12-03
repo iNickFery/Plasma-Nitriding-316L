@@ -769,7 +769,12 @@ impl<'a> AtomStudio3D<'a> {
 
         for &(_, sx, sy, sp_u8, st, idx) in &items {
             let sp = Species::from_u8(sp_u8);
-            let col = color_for_atom_state(sp, st);
+            let raw_col = color_for_atom_state(sp, st);
+            let col = if idx < ion_idx && st == 0 {
+                [(raw_col[0] as u16 * 76 / 100) as u8, (raw_col[1] as u16 * 76 / 100) as u8, (raw_col[2] as u16 * 82 / 100) as u8]
+            } else {
+                raw_col
+            };
             let rad = (sp.atomic_radius_a() as f32 * zoom_scale).round().clamp(3.0, 22.0) as i32;
             draw_shaded_sphere_clip(rgb, sx, sy, rad, col, split_x2, VIEW_H);
             if idx >= ion_idx {
@@ -790,9 +795,11 @@ impl<'a> AtomStudio3D<'a> {
                 fr.pos_xyz[bi * 3], fr.pos_xyz[bi * 3 + 1], fr.pos_xyz[bi * 3 + 2],
                 0.5 * m.lx, 0.5 * m.ly, cam_z, zoom_scale, zoom_ox, zoom_oy,
             );
-            for off in -1..=1 {
-                draw_line_clip(rgb, ix + off, iy, bx + off, by, COL_BONDED, split_x2, VIEW_H);
-                draw_line_clip(rgb, ix, iy + off, bx, by + off, COL_BONDED, split_x2, VIEW_H);
+            if (bx - ix).abs() < 90 && (by - iy).abs() < 90 {
+                for off in -1..=1 {
+                    draw_line_clip(rgb, ix + off, iy, bx + off, by, COL_BONDED, split_x2, VIEW_H);
+                    draw_line_clip(rgb, ix, iy + off, bx, by + off, COL_BONDED, split_x2, VIEW_H);
+                }
             }
         }
 
@@ -820,6 +827,9 @@ impl<'a> AtomStudio3D<'a> {
         let top_ox = split_x2 as f32 + 0.50 * (VIEW_W - split_x2) as f32;
         let top_oy = 62.0 + 0.52 * (VIEW_H - 62) as f32;
         let top_scale = 15.5_f32; // True 1:1 Macro Zoom (~19.5 px Fe radius, 11 px N+ radius!)
+        // Clamp reference Z plane into the crystal so Macro Top Zoom ALWAYS shows the nearest [001] atomic grid
+        // instead of an empty black void when the ion is above the top surface or exiting the bottom!
+        let top_ref_z = ion_z.clamp(2.5, (m.lz - 2.5).max(2.5));
         let mut top_items: Vec<(f32, i32, i32, u8, u8, usize)> = Vec::with_capacity(600);
         for i in 0..n {
             let o = i * 3;
@@ -827,12 +837,12 @@ impl<'a> AtomStudio3D<'a> {
             let py = fr.pos_xyz[o + 1];
             let pz = fr.pos_xyz[o + 2];
             let st = fr.states.get(i).copied().unwrap_or(0);
-            // Show thin 7.2 A horizontal slab right around the ion's current Z plane!
-            let dz_ion = pz - ion_z;
-            if i < ion_idx && st == 0 && (dz_ion < -4.2 || dz_ion > 3.0) {
+            // Show crisp 7.2 A horizontal atomic slab around `top_ref_z`!
+            let dz_ref = pz - top_ref_z;
+            if i < ion_idx && st == 0 && (dz_ref < -4.4 || dz_ref > 2.8) {
                 continue;
             }
-            if i < ion_idx && st != 0 && dz_ion.abs() > 14.0 {
+            if i < ion_idx && st != 0 && dz_ref.abs() > 14.0 {
                 continue;
             }
             let mut dx = px - ion_x;
@@ -857,6 +867,7 @@ impl<'a> AtomStudio3D<'a> {
                 add_halo_clip(rgb, sx, sy, rad * 2, [0, 64, 54], VIEW_W, VIEW_H);
             }
         }
+        fill_rect(rgb, split_x2 + 2, 62, VIEW_W - 2, 87, [8, 13, 24]);
         draw_ttf_text(
             rgb,
             &self.font,
@@ -948,14 +959,15 @@ impl<'a> AtomStudio3D<'a> {
         let by1 = z_to_y(z_lo).clamp(col_y0, col_y1) as usize;
         draw_border(rgb, (col_x0 - 3) as usize, by0, (col_x1 + 3) as usize, by1, COL_BONDED);
 
-        // Col 2 header & exact 10.0 A scale bar
+        // Col 2 header (clean dark backing strip so crystal never overlaps label!) & exact 10.0 A scale bar
+        fill_rect(rgb, split_x1 + 2, 62, split_x2 - 2, 87, [8, 13, 24]);
         draw_ttf_text(
             rgb,
             &self.font,
             (split_x1 + 12) as f32,
             68.0,
             12.5,
-            &format!("3D CUTAWAY 1:1 ({:.1}..{:.1} nm)", ((m.lz - z_hi).max(0.0)) * 0.1, ((m.lz - z_lo).max(0.0)) * 0.1),
+            &format!("3D X-RAY CUTAWAY 1:1 ({:.1}..{:.1} nm)", ((m.lz - z_hi).max(0.0)) * 0.1, ((m.lz - z_lo).max(0.0)) * 0.1),
             COL_BONDED,
         );
         let sb_len = (10.0 * zoom_scale).round() as usize;
@@ -1388,6 +1400,22 @@ fn draw_line_clip(
     }
 }
 
+/// Computes the active frame span so videos don't sit frozen after a channeling ion exits the bottom slab.
+/// Keeps every frame while the ion has KE > 1.0 eV or recoils/sputtering are active, plus an 18-frame (0.6 s) hold.
+fn active_frame_count(m: &MovieData) -> usize {
+    let n = m.frames.len();
+    if n <= 36 {
+        return n;
+    }
+    let mut last_active = 0usize;
+    for (i, fr) in m.frames.iter().enumerate() {
+        if fr.ion_energy_ev > 1.0 || fr.recoil_count > 0 || fr.sputtered_count > 0 {
+            last_active = i;
+        }
+    }
+    (last_active + 19).clamp(36.min(n), n)
+}
+
 pub fn write_gif(m: &MovieData, path: &str) -> Res {
     if m.frames.is_empty() {
         return Ok(());
@@ -1410,8 +1438,9 @@ pub fn write_gif(m: &MovieData, path: &str) -> Res {
     enc.set_repeat(gif::Repeat::Infinite)?;
 
     let ctx = AtomStudio3D::new(m)?;
-    let stride = (m.frames.len() / 80).max(1);
-    let indices: Vec<usize> = (0..m.frames.len()).step_by(stride).collect();
+    let n_act = active_frame_count(m);
+    let stride = (n_act / 80).max(1);
+    let indices: Vec<usize> = (0..n_act).step_by(stride).collect();
 
     // Render & quantize all GIF frames in parallel across all Rayon CPU cores
     let frames_idx: Vec<Vec<u8>> = indices
@@ -1477,7 +1506,7 @@ pub fn write_mp4(m: &MovieData, path: &str) -> Res<bool> {
 
     let ctx = AtomStudio3D::new(m)?;
     let mut pipe = child.stdin.take().ok_or("no stdin pipe to ffmpeg")?;
-    let n_frames = m.frames.len();
+    let n_frames = active_frame_count(m);
     // Render 16 HD 1280x720 frames concurrently via Rayon (~44 MB chunk RAM), stream in exact order
     const CHUNK: usize = 16;
     for chunk_start in (0..n_frames).step_by(CHUNK) {
@@ -1798,7 +1827,7 @@ pub fn export_stills(dir: &str) -> Res {
     if m.frames.is_empty() {
         return Ok(());
     }
-    let n = m.frames.len();
+    let n = active_frame_count(&m);
     let peak_recoil_idx = m
         .frames
         .iter()
@@ -1808,10 +1837,10 @@ pub fn export_stills(dir: &str) -> Res {
         .unwrap_or(n / 3);
     let key_indices = [
         0usize,
-        (n / 20).clamp(1, n - 1),
-        peak_recoil_idx.min(n - 1),
-        ((peak_recoil_idx + n - 1) / 2).min(n - 1),
-        n - 1,
+        (n / 4).clamp(1, n - 1),
+        (n / 2).clamp(1, n - 1),
+        ((3 * n) / 4).clamp(1, n - 1),
+        peak_recoil_idx.min(n - 1).max(n.saturating_sub(18)),
     ];
     let ctx = AtomStudio3D::new(&m)?;
     let rendered_stills: Vec<(usize, Vec<u8>)> = key_indices

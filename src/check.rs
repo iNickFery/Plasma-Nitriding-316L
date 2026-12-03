@@ -33,7 +33,7 @@ use crate::solver::{
 use crate::trials::wilson_95_ci_pct;
 
 pub fn run_self_tests(base_cfg: &Config) -> bool {
-    println!("Running plasma_nitriding_316l v4.3 physics & numerics self-test (22 tests)...");
+    println!("Running plasma_nitriding_316l v4.4 physics & numerics self-test (22 tests)...");
     let pairs = PairTable::new();
     let mut all_ok = true;
 
@@ -557,7 +557,7 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
     // Test 16: Full-HD 100.0s (3000-frame @ 30 FPS) 7-chapter Cinema engine audit
     let t16_ok = crate::cinema::verify_cinema_engine();
     println!(
-        "  [{}] Test 16 - Full-HD 5-Min Cinema 3D engine: {}x{} @ {}fps = {} frames (300.0s / 5:00)",
+        "  [{}] Test 16 - Full-HD 2:30 X-Ray Cinema 3D engine: {}x{} @ {}fps = {} frames (150.0s / 2:30)",
         if t16_ok { "PASS" } else { "FAIL" },
         crate::cinema::CINEMA_W,
         crate::cinema::CINEMA_H,
@@ -811,7 +811,7 @@ pub fn run_self_tests(base_cfg: &Config) -> bool {
     all_ok &= t21_ok;
 
     // Test 22: Dense Multi-Ion 10 keV Stress Test (10 concurrent ions on 6x6x10 = 1440 atoms)
-    // Verifies zero velocity blowup, exact dual early-break guard, & finite temperature under v4.3 SoA r-RESPA!
+    // Verifies zero velocity blowup, exact dual early-break guard, & finite temperature under v4.4 SoA r-RESPA!
     let mut stress_cfg = base_cfg.clone();
     stress_cfg.cells_x = 6;
     stress_cfg.cells_y = 6;
